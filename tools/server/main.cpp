@@ -226,6 +226,11 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
       bc.thinking_open = tok.encode(" to=self<|message|>");
       bc.thinking_end = eom;
     }
+    if (bc.thinking_end < 0 && !o.thinking_end_str.empty()) bc.thinking_end = tok.token_id(o.thinking_end_str);
+    if (bc.thinking_end < 0) bc.thinking_end = tok.token_id("[/THINK]");  // NemoChonk
+    if (bc.thinking_open.empty() && bc.thinking_end >= 0 && bc.thinking_end == tok.token_id("[/THINK]")) {
+      if (const int32_t th = tok.token_id("[THINK]"); th >= 0) bc.thinking_open = {th};
+    }
   }
   return bc;
 }
@@ -420,7 +425,7 @@ int server_main(int argc, char **argv) {
       core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
       if (o.thinking_budget > 0) {
         const std::string end_note =
-            bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
+            bc.thinking_end >= 0 ? " (" + o.thinking_end_str + " = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no " + o.thinking_end_str + " token)";
         std::fprintf(stderr, "server: thinking budget %d reasoning tokens, then %zu close token(s)%s\n", o.thinking_budget,
                      bc.thinking_close.size(), end_note.c_str());
       }
