@@ -128,6 +128,65 @@ class NemoParser final : public OutputParser {
   }
 };
 
+// Structured output (response_format, guided_json): NemoChonk's prompt ends
+// outside the reasoning block, so token 0 may either open reasoning ([THINK])
+// or begin the constrained content directly. Allow [THINK] alongside inner's
+// initial mask at token 0; if [THINK] is chosen, lift the constraint until
+// [/THINK], then enforce inner; if [THINK] is skipped, enforce inner directly.
+class NemoGate final : public core::TokenConstraint {
+ public:
+  NemoGate(std::unique_ptr<core::TokenConstraint> inner, int32_t think, int32_t end_think, int32_t vocab)
+      : inner_(std::move(inner)), think_(think), end_think_(end_think), vocab_(vocab) {}
+
+  const uint64_t *allowed() override {
+    if (state_ == thinking) return nullptr;
+    if (state_ == content) return inner_->allowed();
+    const uint64_t *m = inner_->allowed();
+    if (!m) return nullptr;
+    if (first_mask_.empty()) {
+      const size_t words = static_cast<size_t>((vocab_ + 63) / 64);
+      first_mask_.assign(m, m + words);
+      first_mask_[static_cast<size_t>(think_) >> 6] |= 1ull << (think_ & 63);
+    }
+    return first_mask_.data();
+  }
+
+  void accept(int32_t token) override {
+    if (state_ == start) {
+      if (token == think_) {
+        state_ = thinking;
+      } else {
+        state_ = content;
+        inner_->accept(token);
+      }
+    } else if (state_ == thinking) {
+      if (token == end_think_) state_ = content;
+    } else {
+      inner_->accept(token);
+    }
+  }
+
+ private:
+  enum State : uint8_t { start, thinking, content };
+  std::unique_ptr<core::TokenConstraint> inner_;
+  int32_t think_, end_think_, vocab_;
+  State state_ = start;
+  std::vector<uint64_t> first_mask_;
+};
+
+class NemoGateSpec final : public core::ConstraintSpec {
+ public:
+  NemoGateSpec(std::shared_ptr<const core::ConstraintSpec> inner, int32_t think, int32_t end_think, int32_t vocab)
+      : inner_(std::move(inner)), think_(think), end_think_(end_think), vocab_(vocab) {}
+  std::unique_ptr<core::TokenConstraint> start() const override {
+    return std::make_unique<NemoGate>(inner_->start(), think_, end_think_, vocab_);
+  }
+
+ private:
+  std::shared_ptr<const core::ConstraintSpec> inner_;
+  int32_t think_, end_think_, vocab_;
+};
+
 class NemoChat final : public ChatFormat {
  public:
   bool thinking(const Value *) const override { return true; }
@@ -148,6 +207,14 @@ class NemoChat final : public ChatFormat {
   }
   std::unique_ptr<OutputParser> parser(bool, const Value *tools) const override {
     return std::make_unique<NemoParser>(tools && !tools->arr.empty(), tools);
+  }
+  std::shared_ptr<const core::ConstraintSpec> content_constraint(std::shared_ptr<const core::ConstraintSpec> inner,
+                                                                 const Tokenizer &tok) const override {
+    const int32_t think = tok.token_id(kThink);
+    const int32_t end_think = tok.token_id(kEndThink);
+    const int32_t vocab = tok.vocab_size();
+    if (!inner || think < 0 || end_think < 0 || think >= vocab || vocab <= 0) return inner;
+    return std::make_shared<NemoGateSpec>(std::move(inner), think, end_think, vocab);
   }
 
   bool render(const Value &messages, const Value *tools, const ChatOptions &opt,
