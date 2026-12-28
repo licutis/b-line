@@ -130,7 +130,7 @@ class NemoParser final : public OutputParser {
 
 class NemoChat final : public ChatFormat {
  public:
-  bool thinking(const Value *) const override { return false; }
+  bool thinking(const Value *) const override { return true; }
   bool native_spans() const override { return true; }
   std::vector<string_view> reasoning_efforts() const override { return {"low", "high", "max"}; }
   string_view default_reasoning_effort() const override { return "high"; }
