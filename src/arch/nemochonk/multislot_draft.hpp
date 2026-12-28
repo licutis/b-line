@@ -86,16 +86,48 @@ inline std::vector<DFlashBatchChunk> plan_dflash_chunks(const std::vector<int> &
   return chunks;
 }
 
-// Lossless 60-bit signature encoding (n_segs, seg_slot[0..n-1] in 0..7, seg_rows[0..n-1] in 1..16)
-// for multi-slot verify SYCL graph keys.
-inline uint64_t pack_slot_rows_sig(const int *seg_slot, const int *seg_rows, int n_segs) {
-  uint64_t sig = static_cast<uint64_t>(n_segs & 0xF) << 60;
-  for (int k = 0; k < n_segs && k < kMaxSlots; ++k) {
-    const uint64_t entry = (static_cast<uint64_t>(seg_slot[k] & 0x7) << 4) |
-                           static_cast<uint64_t>((seg_rows[k] - 1) & 0xF);
-    sig |= (entry << (k * 7));
+// Lossless signature encoding (n_segs in 0..16, seg_slot[k] in 0..15, seg_rows[k] in 1..16)
+// for multi-slot verify SYCL graph keys. Each segment k uses 8 bits:
+//   high nibble [7:4] = seg_slot[k] & 0xF (0..15)
+//   low  nibble [3:0] = (seg_rows[k] - 1) & 0xF (0..15 -> 1..16 rows)
+// Segments 0..7 pack into `lo`, segments 8..15 pack into `hi`.
+struct SlotRowsSig {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  uint8_t n_segs = 0;
+
+  bool operator==(const SlotRowsSig &) const = default;
+  auto operator<=>(const SlotRowsSig &) const = default;
+};
+
+inline SlotRowsSig pack_slot_rows_sig(const int *seg_slot, const int *seg_rows, int n_segs) {
+  SlotRowsSig sig{};
+  const int n = std::clamp(n_segs, 0, kMaxSlots);
+  sig.n_segs = static_cast<uint8_t>(n);
+  for (int k = 0; k < n; ++k) {
+    const uint64_t byte = (static_cast<uint64_t>(seg_slot[k] & 0xF) << 4) |
+                          static_cast<uint64_t>((seg_rows[k] - 1) & 0xF);
+    if (k < 8)
+      sig.lo |= (byte << (k * 8));
+    else
+      sig.hi |= (byte << ((k - 8) * 8));
   }
   return sig;
+}
+
+// Returns true iff `sig` references `slot` in any segment k in [0, sig.n_segs).
+// Used for selective `multi_graphs_` invalidation when a slot's KV slab base changes.
+inline bool slot_rows_sig_uses_slot(const SlotRowsSig &sig, int slot) {
+  if (slot < 0 || slot >= kMaxSlots)
+    return false;
+  const uint8_t target = static_cast<uint8_t>(slot & 0xF);
+  for (int k = 0; k < static_cast<int>(sig.n_segs); ++k) {
+    const uint64_t word = (k < 8) ? sig.lo : sig.hi;
+    const uint8_t byte = static_cast<uint8_t>((word >> ((k & 7) * 8)) & 0xFFu);
+    if ((byte >> 4) == target)
+      return true;
+  }
+  return false;
 }
 
 } // namespace xenithium::arch::nemochonk

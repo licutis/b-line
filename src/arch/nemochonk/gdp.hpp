@@ -12,7 +12,7 @@ inline constexpr int gram_floats(int rows) {
 void chunk_gdp(Layer &l, int rows, const float *qkv, const float *decay, const float *beta, const float *gate,
                float *state, float *result, float *gram);
 
-// 1..8 streams of Gated Delta Product state for one recurrent layer.
+// 1..16 streams of Gated Delta Product state for one recurrent layer.
 // Layer owns all allocations. Calls enqueue work on its in-order queue.
 struct Gdp {
   explicit Gdp(Layer &l, int slots = 1);

@@ -1346,7 +1346,7 @@ struct Model::Impl {
         slot_pos(size_t(slots), 0), head_transfer(size_t(std::max(4, slots)) * dim), use_graphs(capture),
         outer(configured_chunk(chunk)), row(vocab_size) {
     ensure(arch::nemochonk::context_supported(ctx), "expected 1..1048576 context");
-    ensure(num_slots >= 1 && num_slots <= arch::nemochonk::kMaxSlots, "expected 1..8 slots");
+    ensure(num_slots >= 1 && num_slots <= arch::nemochonk::kMaxSlots, "expected 1..16 slots");
     ensure(snapshots >= 0 && snapshots <= 128, "invalid snapshot capacity");
     cache.resize(size_t(snapshots));
     verify_inputs.resize(size_t(std::max(head_batch, copy_max_rows)), 0);
@@ -1938,11 +1938,12 @@ struct Model::Impl {
 
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
              arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash,
-             double vram_reserve_gib, double card0_later_gib) {
+             double vram_reserve_gib, double card0_later_gib, int64_t kv_pool_tokens) {
   const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
   const bool is_pack = std::filesystem::exists(std::filesystem::path(dir) / "trunk.safetensors");
   const bool use_tp_fabric =
-      is_pack || !dflash.dir.empty() || (tp == 1 || tp == 4) || (!fab_env || std::string_view(fab_env) != "0");
+      is_pack || !dflash.dir.empty() || kv_pool_tokens > 0 || (tp == 1 || tp == 4) ||
+      (!fab_env || std::string_view(fab_env) != "0");
   if (use_tp_fabric) {
     TpConfig cfg;
     cfg.dir = dir;
@@ -1958,6 +1959,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     cfg.copy_lookup = copy_lookup;
     cfg.vram_reserve_gib = vram_reserve_gib;
     cfg.card0_later_gib = card0_later_gib;
+    cfg.kv_pool_tokens = kv_pool_tokens;
     cfg.dflash_dir = dflash.dir;
     cfg.dflash_depth = dflash.depth;
     cfg.dflash_dense_bytes = dflash.dense_bytes;
@@ -1971,6 +1973,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     return;
   }
   ensure(tp == 2, "legacy layer-split path requires --tp 2");
+  ensure(kv_pool_tokens <= 0, "legacy layer-split path does not support --kv-pool-tokens");
   impl = std::make_unique<Impl>(dir, context, snapshots, graphs, kv, chunk, slots, copy_lookup);
   if (!mtp.empty()) {
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, kv, slots);
@@ -2353,6 +2356,14 @@ void Model::snap_free(int id) {
   if (impl->engram_graft) impl->engram_graft->snap_free(id);
 }
 
+int64_t Model::kv_pool_tokens() const {
+  return tp_impl ? tp_impl->kv_pool_tokens() : 0;
+}
+
+int64_t Model::kv_free_tokens() const {
+  return tp_impl ? tp_impl->kv_free_tokens() : 0;
+}
+
 int64_t Model::kv_fill_tokens() const {
   if (tp_impl) return tp_impl->kv_fill_tokens();
   int64_t total = 0;
@@ -2361,11 +2372,35 @@ int64_t Model::kv_fill_tokens() const {
   return total;
 }
 
+bool Model::kv_reserve(int slot, int64_t tokens) {
+  return tp_impl ? tp_impl->kv_reserve(slot, tokens) : true;
+}
+
 void Model::kv_release(int slot) {
   if (tp_impl) { tp_impl->kv_release(slot); return; }
   if (slot < 0 || slot >= impl->num_slots)
     return;
   impl->reset_slot(slot);
+}
+
+void Model::kv_trim(int slot, int64_t tokens) {
+  if (tp_impl) tp_impl->kv_trim(slot, tokens);
+}
+
+int64_t Model::kv_held_tokens(int slot) const {
+  return tp_impl ? tp_impl->kv_held_tokens(slot) : 0;
+}
+
+int Model::kv_page_tokens() const {
+  return tp_impl ? tp_impl->kv_page_tokens() : 64;
+}
+
+int64_t Model::kv_ahead(int depth) const {
+  return tp_impl ? tp_impl->kv_ahead(depth) : core::StepModel::kv_ahead(depth);
+}
+
+bool Model::spill_kv_record() const {
+  return tp_impl ? tp_impl->spill_kv_record() : false;
 }
 
 void Model::set_engram_graft_spill_key(const std::string &adapter_sha256, float alpha, float tau) {

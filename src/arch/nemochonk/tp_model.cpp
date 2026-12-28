@@ -5,6 +5,7 @@
 
 #include "tp_model.hpp"
 #include "serve_options.hpp"
+#include "slab_pool.hpp"
 #include "xenithium/arch/nemochonk/upload_serializer.hpp"
 #include "engram_graft/graft_adapter.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
@@ -295,6 +296,7 @@ struct TpSlotMap {
   int seg_rows[arch::nemochonk::kMaxSlots];
   int n_segs;
 };
+static_assert(sizeof(TpSlotMap) <= 512, "TpSlotMap must stay well below Level Zero kernel arg limit");
 
 // OCP FP8 E4M3fn device helpers (strictly FP32 + integer ops, zero FP64)
 inline uint8_t f32_to_fp8_e4m3_dev(float x) {
@@ -2242,7 +2244,7 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
   });
 }
 
-struct TpSegPos8 {
+struct TpSegPos {
   int32_t p[arch::nemochonk::kMaxSlots];
 };
 
@@ -2262,7 +2264,7 @@ void k_set_tree_meta(sycl::queue &q, int32_t *parent_d, uint32_t *mask_d, TpTree
   });
 }
 
-inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos8 vals, int n) {
+inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos vals, int n) {
   if (n <= 0) return;
   q.parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> i) {
     pos_d[i[0]] = vals.p[i[0]];
@@ -5841,7 +5843,7 @@ class TpModel final : public TpStepModel {
   };
   using GraphKey = std::tuple<int, int, int, int, uint32_t>;
   // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (graft_on<<2)|(need_tape<<1)|(parity&1))
-  using MultiGraphKey = std::tuple<uint64_t, uint8_t, int, uint8_t>;
+  using MultiGraphKey = std::tuple<arch::nemochonk::SlotRowsSig, uint16_t, int, uint8_t>;
 
   struct Snapshot {
     bool live = false;
@@ -5864,6 +5866,7 @@ class TpModel final : public TpStepModel {
   int C_ = 2;
   int ctx_ = 0;
   int num_slots_ = 1;
+  arch::nemochonk::SlabPool slab_pool_;
   int dsa_tile_ = kDsaSeg;
   int batch_ = 512;
   int chunk_ = 4096;
@@ -6168,10 +6171,113 @@ class TpModel final : public TpStepModel {
     }
   }
 
-  // ---------- KV serialization (read from Card 0, broadcast write to all C cards) ----------
+  // ---------- KV serialization & slab relocation (read from Card 0, broadcast write to all C cards) ----------
+  size_t slot_base_tok(int slot) const {
+    return slab_pool_.slot_base_tok(slot);
+  }
+
+  void copy_dsa_block_range_d2d(TpBlock &b, sycl::queue &q, size_t dst_tok, size_t src_tok, size_t ntok) const {
+    if (ntok == 0 || dst_tok == src_tok) return;
+    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+      q.memcpy(b.int4_kv.keys + dst_tok * 128, b.int4_kv.keys + src_tok * 128, ntok * 128);
+      q.memcpy(b.int4_kv.values + dst_tok * 128, b.int4_kv.values + src_tok * 128, ntok * 128);
+      q.memcpy(b.int4_kv.ks + dst_tok * 4, b.int4_kv.ks + src_tok * 4, ntok * 4 * sizeof(bf16));
+      q.memcpy(b.int4_kv.vs + dst_tok * 4, b.int4_kv.vs + src_tok * 4, ntok * 4 * sizeof(bf16));
+      q.memcpy(b.index_keys_fp8 + dst_tok * kIdxDim, b.index_keys_fp8 + src_tok * kIdxDim, ntok * kIdxDim);
+    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+      q.memcpy(b.packed_kv.keys + dst_tok * kDsaDim, b.packed_kv.keys + src_tok * kDsaDim, ntok * kDsaDim);
+      q.memcpy(b.packed_kv.values + dst_tok * 128, b.packed_kv.values + src_tok * 128, ntok * 128);
+      q.memcpy(b.packed_kv.ks + dst_tok, b.packed_kv.ks + src_tok, ntok * sizeof(float));
+      q.memcpy(b.packed_kv.vs + dst_tok * 8, b.packed_kv.vs + src_tok * 8, ntok * 8 * sizeof(bf16));
+      q.memcpy(b.index_keys + dst_tok * kIdxDim, b.index_keys + src_tok * kIdxDim, ntok * kIdxDim * sizeof(sycl::half));
+    } else {
+      q.memcpy(b.half_kv.keys + dst_tok * kDsaDim, b.half_kv.keys + src_tok * kDsaDim, ntok * kDsaDim * sizeof(sycl::half));
+      q.memcpy(b.half_kv.values + dst_tok * kDsaDim, b.half_kv.values + src_tok * kDsaDim, ntok * kDsaDim * sizeof(sycl::half));
+      q.memcpy(b.index_keys + dst_tok * kIdxDim, b.index_keys + src_tok * kIdxDim, ntok * kIdxDim * sizeof(sycl::half));
+    }
+  }
+
+  void relocate_dsa_slabs_all_cards(const std::vector<arch::nemochonk::SlabMove> &moves) {
+    if (moves.empty()) return;
+    const size_t st = static_cast<size_t>(slab_pool_.slab_tokens());
+    for (int c = 0; c < C_; ++c) {
+      auto &S = cs_[static_cast<size_t>(c)];
+      for (const auto &mv : moves) {
+        const size_t src_tok = static_cast<size_t>(mv.src_slab) * st;
+        const size_t dst_tok = static_cast<size_t>(mv.dst_slab) * st;
+        const size_t ntok = static_cast<size_t>(mv.count_slabs) * st;
+        for (int i = 0; i < 40; ++i) {
+          auto &b = S.blocks[static_cast<size_t>(i)];
+          if (b.is_dsa)
+            copy_dsa_block_range_d2d(b, *S.q, dst_tok, src_tok, ntok);
+        }
+        if (has_mtp_)
+          copy_dsa_block_range_d2d(S.mtp_blk, *S.q, dst_tok, src_tok, ntok);
+      }
+    }
+    for (int c = 0; c < C_; ++c)
+      cs_[static_cast<size_t>(c)].q->wait_and_throw();
+  }
+
+  void invalidate_graphs_for_slots(uint32_t slot_mask) {
+    if (slot_mask == 0) return;
+    if (graphs_.empty() && multi_graphs_.empty()) return;
+    bool any_match = false;
+    for (const auto &kv : graphs_) {
+      const int s = std::get<0>(kv.first);
+      if (s >= 0 && s < 32 && ((slot_mask >> s) & 1u)) {
+        any_match = true;
+        break;
+      }
+    }
+    if (!any_match) {
+      for (const auto &kv : multi_graphs_) {
+        const auto &sig = std::get<0>(kv.first);
+        for (int s = 0; s < num_slots_; ++s) {
+          if (((slot_mask >> s) & 1u) && arch::nemochonk::slot_rows_sig_uses_slot(sig, s)) {
+            any_match = true;
+            break;
+          }
+        }
+        if (any_match) break;
+      }
+    }
+    if (!any_match) return;
+    for (int c = 0; c < C_; ++c)
+      cs_[static_cast<size_t>(c)].q->wait_and_throw();
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+      const int s = std::get<0>(it->first);
+      if (s >= 0 && s < 32 && ((slot_mask >> s) & 1u))
+        it = graphs_.erase(it);
+      else
+        ++it;
+    }
+    for (auto it = multi_graphs_.begin(); it != multi_graphs_.end();) {
+      const auto &sig = std::get<0>(it->first);
+      bool hit = false;
+      for (int s = 0; s < num_slots_; ++s) {
+        if (((slot_mask >> s) & 1u) && arch::nemochonk::slot_rows_sig_uses_slot(sig, s)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit)
+        it = multi_graphs_.erase(it);
+      else
+        ++it;
+    }
+  }
+
+  void ensure_kv_reserved(int slot, int64_t tokens, const char *ctx_name) {
+    if (!slab_pool_.enabled() || tokens <= 0) return;
+    if (!kv_reserve(slot, tokens))
+      ensure(false, std::string(ctx_name) + ": KV slab pool exhausted (need " +
+                        std::to_string(tokens) + " tokens on slot " + std::to_string(slot) + ")");
+  }
+
   void dsa_kv_read_block(const TpBlock &b, sycl::queue &q0, int slot, int ntok, std::vector<uint8_t> &dst,
                          size_t &off) const {
-    const size_t base = size_t(slot) * ctx_;
+    const size_t base = slot_base_tok(slot);
     auto pull = [&](const void *src, size_t bytes) {
       if (bytes == 0) return;
       q0.memcpy(dst.data() + off, src, bytes);
@@ -6197,7 +6303,7 @@ class TpModel final : public TpStepModel {
   }
 
   void dsa_kv_write_block(TpBlock &b, sycl::queue &q, int slot, int ntok, const uint8_t *src, size_t &off) const {
-    const size_t base = size_t(slot) * ctx_;
+    const size_t base = slot_base_tok(slot);
     auto push = [&](void *dst, size_t bytes) {
       if (bytes == 0) return;
       q.memcpy(dst, src + off, bytes);
@@ -6224,24 +6330,7 @@ class TpModel final : public TpStepModel {
 
   void dsa_kv_copy_d2d(TpBlock &b, sycl::queue &q, int dst_slot, int src_slot, int ntok) const {
     if (ntok <= 0 || dst_slot == src_slot) return;
-    const size_t db = size_t(dst_slot) * ctx_, sb = size_t(src_slot) * ctx_;
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-      q.memcpy(b.int4_kv.keys + db * 128, b.int4_kv.keys + sb * 128, size_t(ntok) * 128);
-      q.memcpy(b.int4_kv.values + db * 128, b.int4_kv.values + sb * 128, size_t(ntok) * 128);
-      q.memcpy(b.int4_kv.ks + db * 4, b.int4_kv.ks + sb * 4, size_t(ntok) * 4 * sizeof(bf16));
-      q.memcpy(b.int4_kv.vs + db * 4, b.int4_kv.vs + sb * 4, size_t(ntok) * 4 * sizeof(bf16));
-      q.memcpy(b.index_keys_fp8 + db * kIdxDim, b.index_keys_fp8 + sb * kIdxDim, size_t(ntok) * kIdxDim);
-    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
-      q.memcpy(b.packed_kv.keys + db * kDsaDim, b.packed_kv.keys + sb * kDsaDim, size_t(ntok) * kDsaDim);
-      q.memcpy(b.packed_kv.values + db * 128, b.packed_kv.values + sb * 128, size_t(ntok) * 128);
-      q.memcpy(b.packed_kv.ks + db, b.packed_kv.ks + sb, size_t(ntok) * sizeof(float));
-      q.memcpy(b.packed_kv.vs + db * 8, b.packed_kv.vs + sb * 8, size_t(ntok) * 8 * sizeof(bf16));
-      q.memcpy(b.index_keys + db * kIdxDim, b.index_keys + sb * kIdxDim, size_t(ntok) * kIdxDim * sizeof(sycl::half));
-    } else {
-      q.memcpy(b.half_kv.keys + db * kDsaDim, b.half_kv.keys + sb * kDsaDim, size_t(ntok) * kDsaDim * sizeof(sycl::half));
-      q.memcpy(b.half_kv.values + db * kDsaDim, b.half_kv.values + sb * kDsaDim, size_t(ntok) * kDsaDim * sizeof(sycl::half));
-      q.memcpy(b.index_keys + db * kIdxDim, b.index_keys + sb * kIdxDim, size_t(ntok) * kIdxDim * sizeof(sycl::half));
-    }
+    copy_dsa_block_range_d2d(b, q, slot_base_tok(dst_slot), slot_base_tok(src_slot), static_cast<size_t>(ntok));
   }
 
   struct BulkArHandle {
@@ -6346,7 +6435,7 @@ class TpModel final : public TpStepModel {
                          int idx_bucket, bool tree_mode = false) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
-    const size_t base_off = size_t(slot) * ctx_;
+    const size_t base_off = slot_base_tok(slot);
     const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
     double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
     run_mat_bf16(S, b.attn_q, S.x_bf16, S.dsa_q, rows, prefill);
@@ -6596,7 +6685,7 @@ class TpModel final : public TpStepModel {
 
   // Multi-slot batched DSA branch (supports both SYCL graph capture via S.pos_d[sg] and eager fallback)
   void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool graph_mode, int idx_bucket,
-                               uint8_t sparse_mask) {
+                               uint16_t sparse_mask) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const int rows = smap.count;
@@ -6665,7 +6754,7 @@ class TpModel final : public TpStepModel {
       const int r0 = smap.seg_row0[sg];
       const int sr = smap.seg_rows[sg];
       const int p0 = smap.pos[r0];
-      const size_t base_off = size_t(sl) * ctx_;
+      const size_t base_off = slot_base_tok(sl);
       const int32_t *pd = graph_mode ? (S.pos_d + sg) : nullptr;
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
         k_int4_kv_append_d(q, b.int4_kv.slice(base_off), S.dsa_kv + size_t(r0) * 2 * kDsaDim,
@@ -6790,7 +6879,7 @@ class TpModel final : public TpStepModel {
   }
 
   void submit_card_block_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool pre_read_done,
-                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint8_t sparse_mask) {
+                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint16_t sparse_mask) {
     auto &q = *S.q;
     const int rows = smap.count;
     if (!pre_read_done) {
@@ -7146,7 +7235,7 @@ class TpModel final : public TpStepModel {
   }
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
-                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0,
+                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint16_t sparse_mask = 0,
                            int layer_lo = 0, int layer_hi = 40) {
     in_graph_ = graph_mode;
     if (graph_mode && layer_lo == 0) {
@@ -7397,7 +7486,7 @@ class TpModel final : public TpStepModel {
     if (rows > skip) {
       const int nr = rows - skip;
       mtp_project_all(skip, 0, tokens + skip, nr, nr > 4);
-      const size_t base_off = size_t(slot) * ctx_;
+      const size_t base_off = slot_base_tok(slot);
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         auto &b = S.mtp_blk;
@@ -7432,7 +7521,7 @@ class TpModel final : public TpStepModel {
         S.q->memcpy(mtp_work_prev(S), mtp_slot_hist(S, slot), kDim * sizeof(float));
       }
       mtp_project_all(0, 0, &token, 1, false);
-      const size_t base_off = size_t(slot) * ctx_;
+      const size_t base_off = slot_base_tok(slot);
       const int start = pos - 1;
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -7463,6 +7552,7 @@ class TpModel final : public TpStepModel {
     ensure(has_mtp_ && depth_ > 0 && slot >= 0 && slot < num_slots_, "invalid mtp_propose");
     const int p = slot_pos_[static_cast<size_t>(slot)];
     ensure(p > 0 && count >= 0 && count <= depth_, "invalid mtp count");
+    ensure_kv_reserved(slot, std::min<int64_t>(ctx_, static_cast<int64_t>(p) + count), "mtp_propose");
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> res;
     for (int step_i = 0; step_i < count && p + step_i + 1 < ctx_; ++step_i) {
@@ -7561,7 +7651,9 @@ class TpModel final : public TpStepModel {
   void merge_picks(int rows, int32_t *out) { merge_picks_with_max(rows, out, nullptr); }
 
   void alloc_dsa_block_kv(CardState &S, TpBlock &B) {
-    const size_t total_tok = size_t(num_slots_) * ctx_;
+    const size_t total_tok = slab_pool_.enabled()
+                                 ? static_cast<size_t>(slab_pool_.pool_tokens())
+                                 : (size_t(num_slots_) * static_cast<size_t>(ctx_));
     if (kv_mode_ == arch::nemochonk::KvMode::int4) {
       B.int4_kv.keys = S.alloc<uint8_t>(total_tok * 128);
       B.int4_kv.values = S.alloc<uint8_t>(total_tok * 128);
@@ -8588,6 +8680,36 @@ public:
         tree_parents_(static_cast<size_t>(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots))) {
     ensure(C_ == 1 || C_ == 2 || C_ == 4, "TP width must be 1, 2, or 4");
     ensure(arch::nemochonk::context_supported(ctx_, 128), "unsupported context");
+    {
+      int64_t eff_pool_tokens = 0;
+      if (cfg.kv_pool_tokens > 0) {
+        constexpr int64_t kSlab = arch::nemochonk::kDefaultSlabTokens;
+        const int64_t slot_max_slabs = (static_cast<int64_t>(ctx_) + kSlab - 1) / kSlab;
+        const int64_t min_pool = slot_max_slabs * kSlab;
+        const int64_t max_useful = static_cast<int64_t>(num_slots_) * min_pool;
+        const int64_t rounded = (cfg.kv_pool_tokens / kSlab) * kSlab;
+        if (rounded < min_pool)
+          throw std::invalid_argument("NemoChonk TP: kv_pool_tokens (" + std::to_string(cfg.kv_pool_tokens) +
+                                      ") must be >= ceil(ctx / 16384) * 16384 (" + std::to_string(min_pool) + ")");
+        if (rounded > max_useful) {
+          std::fprintf(stderr,
+                       "NemoChonk TP%d: clamping --kv-pool-tokens %lld down to max useful %lld (%d slots x %lld slabs)\n",
+                       C_, static_cast<long long>(cfg.kv_pool_tokens), static_cast<long long>(max_useful),
+                       num_slots_, static_cast<long long>(slot_max_slabs));
+          eff_pool_tokens = max_useful;
+        } else {
+          eff_pool_tokens = rounded;
+        }
+      }
+      slab_pool_ = arch::nemochonk::SlabPool(num_slots_, ctx_, eff_pool_tokens, arch::nemochonk::kDefaultSlabTokens);
+      if (slab_pool_.enabled()) {
+        const double kv_gib = double(slab_pool_.pool_tokens()) * double(8 * kv_bytes_per_layer_per_tok()) / 1073741824.0;
+        std::fprintf(stderr,
+                     "NemoChonk TP%d: elastic %dK slab KV pool enabled (%d slabs = %lld tokens, %.2f GiB/card, %d slots x %d ctx)\n",
+                     C_, slab_pool_.slab_tokens() / 1024, slab_pool_.pool_slabs(),
+                     static_cast<long long>(slab_pool_.pool_tokens()), kv_gib, num_slots_, ctx_);
+      }
+    }
     is_pack_ = std::filesystem::exists(std::filesystem::path(cfg.dir) / "trunk.safetensors");
     model_dir_ = cfg.dir;
     vpc_ = kVocab / C_;
@@ -8808,9 +8930,11 @@ public:
         const auto vs = l0::vram_state(loader_->info(fab_->rank_index(static_cast<size_t>(c))));
         known = vs.ok;
         double later = cfg.vram_reserve_gib * 1024.0 + (c == 0 ? cfg.card0_later_gib * 1024.0 : 0.0);
-        if (cfg.dflash_dir.empty() && !cfg.mtp.empty())  // the MTP sidecar: weights over the cards, its KV on each
+        if (cfg.dflash_dir.empty() && !cfg.mtp.empty()) { // the MTP sidecar: weights over the cards, its KV on each
+          const int64_t mtp_kv_tok = slab_pool_.enabled() ? slab_pool_.pool_tokens() : (int64_t(num_slots_) * ctx_);
           later += 1.72 * 1024.0 / C_ +
-                   double(num_slots_) * ctx_ * double(arch::nemochonk::cache_bytes(kv_mode_)) / kMiB;
+                   double(mtp_kv_tok) * double(arch::nemochonk::cache_bytes(kv_mode_)) / kMiB;
+        }
         room[static_cast<size_t>(c)] = double(vs.free) / kMiB - later;
       }
       for (const int most = batch_; known;) {
@@ -9375,7 +9499,40 @@ public:
   int cand_tiles() const override { return cands_ ? arch::HeadCands::max_tiles() : 0; }
   bool device_sample() const override { return gpu_sample_on_; }
 
-  // ---------- PR #65 KV Metrics ----------
+  // ---------- KV Pool & Metrics (Option 2B Elastic 16K Slab Pool) ----------
+  int64_t kv_pool_tokens() const override { return slab_pool_.pool_tokens(); }
+  int64_t kv_free_tokens() const override { return slab_pool_.free_tokens(); }
+  int64_t kv_held_tokens(int slot) const override { return slab_pool_.held_tokens(slot); }
+  int kv_page_tokens() const override { return slab_pool_.enabled() ? slab_pool_.slab_tokens() : 64; }
+  bool spill_kv_record() const override { return false; }
+  int64_t kv_ahead(int depth) const override {
+    return arch::nemochonk::compute_kv_ahead(depth, copy_lookup_, copy_max_rows_, dflash_ != nullptr, dflash_depth_,
+                                             has_mtp_, depth_);
+  }
+  bool kv_reserve(int slot, int64_t tokens) override {
+    if (!slab_pool_.enabled()) return true;
+    auto res = slab_pool_.reserve(slot, tokens);
+    if (!res.ok) return false;
+    if (!res.moves.empty())
+      relocate_dsa_slabs_all_cards(res.moves);
+    if (res.invalidated_slots != 0)
+      invalidate_graphs_for_slots(res.invalidated_slots);
+    return true;
+  }
+  void kv_trim(int slot, int64_t tokens) override {
+    if (slot < 0 || slot >= num_slots_) return;
+    if (tokens <= 0) {
+      kv_release(slot);
+      return;
+    }
+    if (slab_pool_.enabled()) {
+      const uint32_t inv = slab_pool_.trim(slot, tokens);
+      if (inv != 0) invalidate_graphs_for_slots(inv);
+    }
+    const int clamped = static_cast<int>(std::clamp<int64_t>(tokens, 0, ctx_));
+    if (slot_pos_[static_cast<size_t>(slot)] > clamped)
+      slot_pos_[static_cast<size_t>(slot)] = clamped;
+  }
   int64_t kv_fill_tokens() const override {
     int64_t total = 0;
     for (int p : slot_pos_) total += p;
@@ -9386,6 +9543,14 @@ public:
       slot_pos_[static_cast<size_t>(slot)] = 0;
       tree_parents_[static_cast<size_t>(slot)].clear();
       if (engram_graft_) engram_graft_->reset_slot(slot);
+      if (pending_slot_ == slot) {
+        pending_slot_ = -1;
+        pending_row_ = -1;
+      }
+      if (slab_pool_.enabled()) {
+        const uint32_t inv = slab_pool_.release(slot);
+        if (inv != 0) invalidate_graphs_for_slots(inv);
+      }
     }
   }
 
@@ -9394,6 +9559,10 @@ public:
     ensure(slot >= 0 && slot < num_slots_, "invalid slot");
     tree_parents_[static_cast<size_t>(slot)].clear();
     if (engram_graft_) engram_graft_->reset_slot(slot);
+    if (slab_pool_.enabled()) {
+      const uint32_t inv = slab_pool_.release(slot);
+      if (inv != 0) invalidate_graphs_for_slots(inv);
+    }
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -9435,6 +9604,7 @@ public:
     winners_ready_rows_ = 0;
     cached_picks_rows_ = 0;
     const int p_start = slot_pos_[static_cast<size_t>(slot)];
+    ensure_kv_reserved(slot, static_cast<int64_t>(p_start) + n, "prefill");
     if (prof_) prof_reset();
     for (int off = 0; off < n; off += batch_) {
       const int m = std::min(batch_, n - off);
@@ -9477,7 +9647,7 @@ public:
   // ---------- Decode step (untouched SYCL graph fast path for slots==1, batched TpSlotMap for multi-slot!) ----------
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
     const int n_seqs = static_cast<int>(slots.size());
-    ensure(n_seqs >= 1 && n_seqs <= num_slots_ && n_seqs <= 8, "invalid decode batch");
+    ensure(n_seqs >= 1 && n_seqs <= num_slots_ && n_seqs <= arch::nemochonk::kMaxSlots, "invalid decode batch");
     uint32_t seen_slots = 0;
     for (int r = 0; r < n_seqs; ++r) {
       const int sr = slots[static_cast<size_t>(r)];
@@ -9485,6 +9655,10 @@ public:
       ensure(!(seen_slots & (1u << sr)), "duplicate slot in decode batch");
       seen_slots |= (1u << sr);
       ensure(slot_pos_[static_cast<size_t>(sr)] < ctx_, "slot ctx overflow");
+    }
+    for (int r = 0; r < n_seqs; ++r) {
+      const int sr = slots[static_cast<size_t>(r)];
+      ensure_kv_reserved(sr, static_cast<int64_t>(slot_pos_[static_cast<size_t>(sr)]) + 1, "step");
     }
 
     // Fast path: single active slot, no MTP/DBlaze/capture -> per-slot keyed full-model SYCL step graph!
@@ -9748,9 +9922,9 @@ public:
         ensure(total_rows <= verify_tape_rows_, "multi-slot verify requires 16-row verify tape");
 
       bool boundary_any = false;
-      uint8_t sparse_mask = 0;
+      uint16_t sparse_mask = 0;
       int bucket = 0;
-      TpSegPos8 seg_p0{};
+      TpSegPos seg_p0{};
       for (int k = 0; k < n_seqs; ++k) {
         const int p0 = smap.pos[smap.seg_row0[k]];
         const int sr = smap.seg_rows[k];
@@ -9758,10 +9932,12 @@ public:
         seg_p0.p[k] = static_cast<int32_t>(p0);
         if (p0 < kDsaTop && p0 + sr > kDsaTop) boundary_any = true;
         if (p0 >= kDsaTop) {
-          sparse_mask |= static_cast<uint8_t>(1u << k);
+          sparse_mask |= static_cast<uint16_t>(1u << k);
           bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
         }
       }
+      for (int k = 0; k < n_seqs; ++k)
+        ensure_kv_reserved(smap.seg_slot[k], static_cast<int64_t>(seg_p0.p[k]) + smap.seg_rows[k], "verify_multi");
       const bool graft_fits = (!engram_graft_ || engram_graft_->alpha() == 0.0f || total_rows <= engram_graft_->max_rows());
       const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_ && graft_fits;
 
@@ -9783,7 +9959,7 @@ public:
       bool replayed = false;
       if (try_graph) {
         const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
-        const uint64_t sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
+        const auto sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
         const uint8_t flags = static_cast<uint8_t>((graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity_ & 1u));
         const MultiGraphKey mkey{sig, sparse_mask, bucket, flags};
         auto git = multi_graphs_.find(mkey);
@@ -9893,6 +10069,7 @@ public:
     ensure(s.slot >= 0 && s.slot < num_slots_ && s.tokens && s.rows >= 1, "invalid verify segment");
     const int p0 = slot_pos_[static_cast<size_t>(s.slot)];
     ensure(p0 >= (cap_on_ ? 0 : 1) && s.rows <= ctx_ - p0 && s.rows <= max_head_rows_, "invalid verify range");
+    ensure_kv_reserved(s.slot, static_cast<int64_t>(p0) + s.rows, "verify");
 
     verify_multi_ = false;
     verify_slots_.clear();
@@ -10277,7 +10454,7 @@ public:
       }
       if (need_compact) {
         // Compact accepted tree path rows into contiguous DSA KV + index slots [p0 .. p0 + a.n - 1]
-        const size_t base_off = size_t(slot) * ctx_;
+        const size_t base_off = slot_base_tok(slot);
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
           for (int i = 0; i < 40; ++i) {
@@ -10468,6 +10645,7 @@ public:
            "invalid snap_restore");
     tree_parents_[static_cast<size_t>(slot)].clear();
     const auto &sn = snaps_[static_cast<size_t>(id)];
+    ensure_kv_reserved(slot, sn.pos, "snap_restore");
     if (dflash_ && static_cast<int>(sn.dflash_ring.size()) == C_)
       dflash_->settle(slot, 0);
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
@@ -10522,6 +10700,7 @@ public:
     ensure(src >= 0 && src < num_slots_ && slot_pos_[static_cast<size_t>(src)] > 0, "invalid snap_fork src");
     if (dst == src) return;
     const int pos = slot_pos_[static_cast<size_t>(src)];
+    ensure_kv_reserved(dst, pos, "snap_fork");
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -10831,6 +11010,12 @@ public:
       return false;
 
     const int pos = static_cast<int>(u_pos);
+    if (pos <= 0 || pos > ctx_)
+      return false;
+    if (slab_pool_.enabled() && !kv_reserve(slot, pos))
+      return false;
+    tree_parents_[static_cast<size_t>(slot)].clear();
+    if (engram_graft_) engram_graft_->reset_slot(slot);
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     const size_t gdp_card_bytes = gdp_snap_floats_per_card() * sizeof(float);
     const size_t kv_base_off = 64 + size_t(C_) * gdp_card_bytes;
@@ -10946,17 +11131,9 @@ public:
     return spill_write_slot(slot, tokens > 0 ? static_cast<int>(tokens) : p);
   }
   bool kv_restore(int slot, uint64_t key, int64_t tokens) override {
-    if (slot >= 0 && slot < num_slots_) {
-      tree_parents_[static_cast<size_t>(slot)].clear();
-      if (engram_graft_) engram_graft_->reset_slot(slot);
-    }
     return spill_read_slot(slot, key, tokens);
   }
   bool snap_restore_disk(int slot, uint64_t key) override {
-    if (slot >= 0 && slot < num_slots_) {
-      tree_parents_[static_cast<size_t>(slot)].clear();
-      if (engram_graft_) engram_graft_->reset_slot(slot);
-    }
     return spill_read_slot(slot, key, 0);
   }
 };

@@ -10,7 +10,7 @@
 namespace xenithium::nemochonk {
 
 // Device views owned by Layer. Exactly one representation is allocated.
-// All element offsets use 64-bit size_t to stay overflow-free at 8 slots x 1M context.
+// All element offsets use 64-bit size_t to stay overflow-free at 16 slots x 1M context.
 struct HalfKV {
   sycl::half *keys{}, *values{};
   HalfKV slice(int slot, int ctx) const {
@@ -70,7 +70,7 @@ struct Int4KV {
   }
 };
 
-// NemoChonk Nano Preview sparse MQA attention, supporting 1..8 concurrent slots and
+// NemoChonk Nano Preview sparse MQA attention, supporting 1..16 concurrent slots and
 // fp16 / int8-v4 / rotated-G64-int4 (+ FP8 E4M3 indexer) KV formats up to 1M context.
 struct Attention {
   explicit Attention(Layer &l, arch::nemochonk::KvMode kv = arch::nemochonk::KvMode::fp16, int slots = 1);

@@ -43,7 +43,7 @@ public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
         int depth = 0, arch::nemochonk::KvMode kv = arch::nemochonk::KvMode::fp16, int chunk = 0, int slots = 1,
         bool copy_lookup = false, int tp = 2, const DFlashParams &dflash = {}, double vram_reserve_gib = 0.5,
-        double card0_later_gib = 0.0);
+        double card0_later_gib = 0.0, int64_t kv_pool_tokens = 0);
   // Backward-compatible overload for existing tests / tools passing bool v4 (+ optional tp).
   Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth, bool v4,
         int chunk = 0, int tp = 2)
@@ -61,9 +61,17 @@ public:
   bool snap_live(int slot) const override;
   void resume(int slot) override;
 
-  // PR #65 non-pooled KV fill metrics and explicit slot release.
+  // KV pool & metrics (fixed contiguous mode when kv_pool_tokens == 0; elastic 16K slab pool when > 0).
+  int64_t kv_pool_tokens() const override;
+  int64_t kv_free_tokens() const override;
   int64_t kv_fill_tokens() const override;
+  bool kv_reserve(int slot, int64_t tokens) override;
   void kv_release(int slot) override;
+  void kv_trim(int slot, int64_t tokens) override;
+  int64_t kv_held_tokens(int slot) const override;
+  int kv_page_tokens() const override;
+  int64_t kv_ahead(int depth) const override;
+  bool spill_kv_record() const override;
 
   // Tier-2 KV+GDP spill/restore: pass "ram" (or "memory"/"host") for in-process Host-RAM swap,
   // or a filesystem path for persistent CRC32-checked NVMe spillover (model::KvSpill).

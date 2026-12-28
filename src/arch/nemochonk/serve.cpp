@@ -128,7 +128,8 @@ public:
                resolve_mtp_dir(o, true),
                resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
                parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
-               std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o)) {
+               std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o),
+               o.kv_pool_tokens > 0 ? o.kv_pool_tokens : int64_t{0}) {
     if (!o.engram_graft.empty()) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
       const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
@@ -273,6 +274,15 @@ public:
     engine.set_warmup_pending(false);
   }
 };
+int64_t effective_kv_tokens(const serve::Options &o) {
+  if (o.kv_pool_tokens > 0) {
+    const int64_t slab = kDefaultSlabTokens;
+    const int64_t slot_max_slabs = (o.context + slab - 1) / slab;
+    const int64_t max_useful = int64_t(o.slots) * slot_max_slabs * slab;
+    return std::min((o.kv_pool_tokens / slab) * slab, max_useful);
+  }
+  return int64_t(o.slots) * o.context;
+}
 std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
   check(o);
   constexpr double gib = 1073741824.;
@@ -321,8 +331,10 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
         has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
                     vision_gib(o) + engram_graft_gib(o);
-    p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +
-               (mtp_dir.empty() ? 0.0 : double(o.slots) * double(o.context) * double(cache_bytes(kv_mode)) / gib);
+    const int64_t eff_kv_tokens = effective_kv_tokens(o);
+    p.kv_tokens = eff_kv_tokens;
+    p.kv_gib = double(eff_kv_tokens) * kv_per_tok / gib +
+               (mtp_dir.empty() ? 0.0 : double(eff_kv_tokens) * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);
     p.scratch_gib = std::max(0.5, o.reserve_gib) + 0.65;
     p.prefix_gib = snapshots(o) * (snapshot_gib(!mtp_dir.empty()) + double(o.context) * kv_per_tok / (4. * gib));
@@ -338,18 +350,23 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.arch = "nemochonk";
   p.exact = false;
   const KvMode kv_mode = parse_kv(o.kv);
-  p.cards = 2;
+  const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
+  const bool tp_fabric =
+      (o.kv_pool_tokens > 0) || !o.drafter_model.empty() || (o.tp == 1 || o.tp == 4) ||
+      (!fab_env || std::string_view(fab_env) != "0");
+  const int64_t eff_kv_tokens = effective_kv_tokens(o);
+  p.cards = tp_fabric ? o.tp : 2;
   p.slots = o.slots;
   p.card_gib = util::plan_free_gib();
   p.context = o.context;
-  p.kv_tokens = o.context * o.slots;
+  p.kv_tokens = eff_kv_tokens;
   p.weights_gib = std::max(placement.dense[0], placement.dense[1]) / gib;
   p.hot_experts = 2 * gpu * 512 + placement.hot[0] + placement.hot[1];
   p.experts_total = 28 * 512;
   p.moe_layers = 28;
   p.hot_gib = 2. * gpu * 792. / 1024 + std::max(placement.hot[0], placement.hot[1]) * (1632. / 512 / 1024);
-  const double layer_kv = double(cache_bytes(kv_mode)) * double(o.context) * double(o.slots) / gib;
-  p.kv_gib = 4 * layer_kv;
+  const double layer_kv = double(cache_bytes(kv_mode)) * double(eff_kv_tokens) / gib;
+  p.kv_gib = (tp_fabric ? 8.0 : 4.0) * layer_kv;
   p.state_gib = double(o.slots) * 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
   const int rows = std::max(kPrefillRows, ::xenithium::nemochonk::configured_prefill_rows());
   const bool shared = rows > kPrefillRows;

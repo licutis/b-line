@@ -1,9 +1,12 @@
 #pragma once
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/serve/backend.hpp"
+#include "slab_pool.hpp"
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace xenithium::arch::nemochonk {
 
@@ -30,7 +33,7 @@ inline void validate_serve_options(const serve::Options &o, bool allow_dflash = 
   if (o.kv != "fp16" && o.kv != "int8-v4" && o.kv != "int4")
     throw serve::OptionError("NemoChonk supports --kv fp16, int8-v4 or int4");
   if (o.slots < 1 || o.slots > kMaxSlots || !context_supported(o.context, 128))
-    throw serve::OptionError("NemoChonk needs --slots 1..8 and --context 128..1048576");
+    throw serve::OptionError("NemoChonk needs --slots 1..16 and --context 128..1048576");
   if (o.drafter != 0 && o.drafter != 1)
     throw serve::OptionError("NemoChonk supports --drafter 0|1");
   const bool has_dflash = allow_dflash && o.drafter != 0 && !o.drafter_model.empty();
@@ -49,8 +52,18 @@ inline void validate_serve_options(const serve::Options &o, bool allow_dflash = 
       throw serve::OptionError("NemoChonk supports --drafter 0|1 [--drafter-model DIR] --prefill-chunk 128, 1024 or 4096, "
                                "plus optional --vision / --vision-cpu, --kv-spill-dir, --copy-lookup.");
   }
-  if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context * o.slots)
-    throw serve::OptionError("NemoChonk has fixed per-slot KV caches of --context * --slots tokens");
+  if (o.kv_pool_tokens > 0) {
+    const int64_t slab = kDefaultSlabTokens;
+    const int64_t rounded = (o.kv_pool_tokens / slab) * slab;
+    const int64_t min_pool = ((o.context + slab - 1) / slab) * slab;
+    if (rounded < min_pool)
+      throw serve::OptionError("NemoChonk --kv-pool-tokens must be >= ceil(--context / 16384) * 16384 (got " +
+                               std::to_string(o.kv_pool_tokens) + ", need at least " +
+                               std::to_string(min_pool) + ")");
+    const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
+    if (fab_env && std::string_view(fab_env) == "0")
+      throw serve::OptionError("NemoChonk --kv-pool-tokens requires TP fabric (cannot combine with XEN_NEMO_TP_FABRIC=0)");
+  }
 }
 
 // NemoChonk-only MoE-optimal DBlaze-2 defaults (TP<=2: tree=7, wide=5, cut=0.08; TP4: tree=7, wide=7, cut=0.25)
