@@ -1590,7 +1590,7 @@ struct Server::Impl final : core::EventSink {
              "BadRequestError", "max_tokens"};
       return false;
     }
-    if (static_cast<long long>(prompt_len) >= model.max_model_len || mt > room) {
+    if (static_cast<long long>(prompt_len) >= model.max_model_len) {
       mt = std::max(mt, 0LL);  // an unset cap defaults to a negative room here; do not report a negative request
       err = {400,
              "This model's maximum context length is " + std::to_string(model.max_model_len) +
@@ -1600,6 +1600,7 @@ struct Server::Impl final : core::EventSink {
              "BadRequestError", "max_tokens"};
       return false;
     }
+    if (mt > room) mt = room;  // auto-clamp max_tokens to remaining context room
     sp.max_tokens = static_cast<int32_t>(mt);
 
     if (const Value* st = r.get("stop"); st && !st->is_null()) {
