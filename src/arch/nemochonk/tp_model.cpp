@@ -2705,7 +2705,7 @@ void k_layer_norm_fp8_d(sycl::queue &q, const float *x, const float *scale, cons
 // Batched multi-slot rotated INT4 KV append across all `rows` in one launch (graph-safe via pos_d[sg], 64-bit slab base_off).
 void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, const float *value, const int32_t *pos_d,
                             TpDsaAppendMeta meta, int rows, int kv_stride = kDsaDim) {
-  if (rows <= 0)
+  if (rows <= 0 || rows > arch::nemochonk::kMaxMultiVerifyRows)
     return;
   static const bool wht_esimd = []() {
     const char *e = std::getenv("XEN_NEMO_DSA_WHT_ESIMD");
@@ -2782,7 +2782,7 @@ void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, cons
 // Batched multi-slot FP8 indexer key layer norm + store across all `rows` in one launch.
 void k_layer_norm_fp8_multi(sycl::queue &q, const float *x, const float *scale, const float *bias, uint8_t *dst_base,
                             const int32_t *pos_d, TpDsaAppendMeta meta, int rows) {
-  if (rows <= 0)
+  if (rows <= 0 || rows > arch::nemochonk::kMaxMultiVerifyRows)
     return;
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * kDsaWG, kDsaWG), [=](sycl::nd_item<1> it) {
     const int i = static_cast<int>(it.get_local_linear_id());
@@ -3352,33 +3352,43 @@ void k_ep_bin_local(sycl::queue &q, const int *ids, int *bins, int rows, int e0,
 
 // Ultra-fast small-M (rows = 2..8, routes <= 80) local expert binner for speculative verify.
 // Each token's top-10 routes are distinct experts -> count[le] <= rows <= 8, so every active local
-// expert fits in exactly 1 bin! Layout: bins[0] = total_bins; bin b at bins[1 + b*10]:
-// [0]=live, [1]=local_expert, [2..9]=route_indices[0..live-1]. Zero serial loops, zero -1 clears!
-constexpr int kSmallBinStride = 10;
-// Fused top-10 MoE router + local small-M expert binning in ONE 256-thread WG (rows 1..8, ne <= 512).
-// Eliminates 28 k_ep_bin_small launches and 28 r_ids DRAM round-trips per step; bit-exact to k_route_top10 + k_ep_bin_small.
+// Fused top-10 MoE router + local small-M overflow-splitting expert binner in ONE 256-thread WG
+// (rows 1..32, ne <= 512, bin capacity = 8). Experts with count > 8 split into ceil(count/8) bins
+// (up to 4 bins at rows=32), preserving 128-GRF MaxR=8 zero-spill execution in k_ep_verify_small_mxfp4.
+constexpr int kSmallBinCap = arch::nemochonk::kSmallBinCap;
+constexpr int kSmallBinStride = arch::nemochonk::kSmallBinStride;
+constexpr int kSmallMoeHardMaxRows = arch::nemochonk::kSmallMoeHardMaxRows;
+static_assert(kRoutes == arch::nemochonk::kNemoMoERoutes, "kRoutes mismatch");
+
 inline void k_route_top10_and_bin_small(sycl::queue &q, const float *all_logits, const float *bias, int *all_ids,
                                         float *all_weights, int *bins, int rows, int e0, int ne) {
-  ensure(rows >= 1 && rows <= 8 && ne >= 1 && ne <= 512, "k_route_top10_and_bin_small: rows/ne out of range");
+  ensure(rows >= 1 && rows <= kSmallMoeHardMaxRows && ne >= 1 && ne <= 512,
+         "k_route_top10_and_bin_small: rows/ne out of range");
   constexpr int kSg = 16;
+  constexpr int kSgPerWg = 256 / kSg; // 16 sub-groups per 256-thread WG
+  constexpr int kMaxIter = (kSmallMoeHardMaxRows + kSgPerWg - 1) / kSgPerWg; // 2
   constexpr int kPer = kExperts / kSg; // 32 experts per lane
-  static_assert(kExperts == kSg * kPer, "kExperts must be divisible by 16");
+  static_assert(kExperts == kSg * kPer && kMaxIter == 2, "layout check");
   q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<int> counts(512, h);
-    sycl::local_accessor<int> base(512, h);
+    sycl::local_accessor<int> counts(512, h); // 2 KiB SLM
+    sycl::local_accessor<int> base(512, h);   // 2 KiB SLM (total 4 KiB SLM)
     h.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
       const auto grp = it.get_group();
       const auto sg = it.get_sub_group();
       const int lid = static_cast<int>(it.get_local_linear_id());
-      const int row = static_cast<int>(sg.get_group_linear_id());
+      const int sg_id = static_cast<int>(sg.get_group_linear_id());
       const int lane = static_cast<int>(sg.get_local_linear_id());
 
       if (lid < ne) counts[lid] = 0;
       if (lid + 256 < ne) counts[lid + 256] = 0;
       sycl::group_barrier(grp);
 
-      int my_id = -1;
-      if (row < rows) {
+      int my_id[kMaxIter] = {-1, -1};
+#pragma unroll
+      for (int iter = 0; iter < kMaxIter; ++iter) {
+        const int row = sg_id + iter * kSgPerWg;
+        if (row >= rows)
+          break;
         const float *logits = all_logits + static_cast<size_t>(row) * kExperts;
         int *ids = all_ids + static_cast<size_t>(row) * kRoutes;
         float *weights = all_weights + static_cast<size_t>(row) * kRoutes;
@@ -3411,7 +3421,7 @@ inline void k_route_top10_and_bin_small(sycl::queue &q, const float *all_logits,
           if (best == kExperts) {
             const float nanv = std::numeric_limits<float>::quiet_NaN();
             if (lane == r) {
-              my_id = -1;
+              my_id[iter] = -1;
               my_w = nanv;
             }
             sum += nanv;
@@ -3425,7 +3435,7 @@ inline void k_route_top10_and_bin_small(sycl::queue &q, const float *all_logits,
             }
             const float wp = sycl::select_from_group(sg, my_p, static_cast<uint32_t>(owner));
             if (lane == r) {
-              my_id = best;
+              my_id[iter] = best;
               my_w = wp;
             }
             sum += wp;
@@ -3433,54 +3443,71 @@ inline void k_route_top10_and_bin_small(sycl::queue &q, const float *all_logits,
         }
         if (lane < kRoutes) {
           const float denom = sycl::fmax(sum, 6.103515625e-5f);
-          ids[lane] = my_id;
+          ids[lane] = my_id[iter];
           weights[lane] = my_w / denom * 3.16f;
-          if (my_id >= e0 && my_id < e0 + ne) {
+          if (my_id[iter] >= e0 && my_id[iter] < e0 + ne) {
             sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                              sycl::access::address_space::local_space>
-                ref(counts[my_id - e0]);
+                ref(counts[my_id[iter] - e0]);
             ref.fetch_add(1);
           }
         }
       }
       sycl::group_barrier(grp);
 
+      // Parallel exclusive scan of ceil(count[le] / 8) across experts 0..ne-1
       const int c0 = (lid < ne) ? counts[lid] : 0;
-      const int h0 = c0 > 0 ? 1 : 0;
-      const int b0 = sycl::exclusive_scan_over_group(grp, h0, sycl::plus<int>());
-      const int tot0 = sycl::group_broadcast(grp, b0 + h0, 255);
-      if (h0) {
+      const int nb0 = (c0 + kSmallBinCap - 1) / kSmallBinCap;
+      const int b0 = sycl::exclusive_scan_over_group(grp, nb0, sycl::plus<int>());
+      const int tot0 = sycl::group_broadcast(grp, b0 + nb0, 255);
+      if (nb0 > 0) {
         base[lid] = b0;
-        bins[1 + b0 * kSmallBinStride + 0] = c0 < 8 ? c0 : 8;
-        bins[1 + b0 * kSmallBinStride + 1] = lid;
+        for (int k = 0; k < nb0; ++k) {
+          const int rem = c0 - k * kSmallBinCap;
+          const int lv = rem < kSmallBinCap ? rem : kSmallBinCap;
+          bins[1 + (b0 + k) * kSmallBinStride + 0] = lv;
+          bins[1 + (b0 + k) * kSmallBinStride + 1] = lid;
+        }
         counts[lid] = 0;
       }
       int total_bins = tot0;
       if (ne > 256) {
         const int c1 = (lid + 256 < ne) ? counts[lid + 256] : 0;
-        const int h1 = c1 > 0 ? 1 : 0;
-        const int b1 = sycl::exclusive_scan_over_group(grp, h1, sycl::plus<int>());
-        if (h1) {
+        const int nb1 = (c1 + kSmallBinCap - 1) / kSmallBinCap;
+        const int b1 = sycl::exclusive_scan_over_group(grp, nb1, sycl::plus<int>());
+        if (nb1 > 0) {
           const int dst_b = tot0 + b1;
           base[lid + 256] = dst_b;
-          bins[1 + dst_b * kSmallBinStride + 0] = c1 < 8 ? c1 : 8;
-          bins[1 + dst_b * kSmallBinStride + 1] = lid + 256;
+          for (int k = 0; k < nb1; ++k) {
+            const int rem = c1 - k * kSmallBinCap;
+            const int lv = rem < kSmallBinCap ? rem : kSmallBinCap;
+            bins[1 + (dst_b + k) * kSmallBinStride + 0] = lv;
+            bins[1 + (dst_b + k) * kSmallBinStride + 1] = lid + 256;
+          }
           counts[lid + 256] = 0;
         }
-        total_bins = tot0 + sycl::group_broadcast(grp, b1 + h1, 255);
+        total_bins = tot0 + sycl::group_broadcast(grp, b1 + nb1, 255);
       }
       if (lid == 0)
         bins[0] = total_bins;
       sycl::group_barrier(grp);
 
-      if (row < rows && lane < kRoutes && my_id >= e0 && my_id < e0 + ne) {
-        const int le = my_id - e0;
-        sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                         sycl::access::address_space::local_space>
-            ref(counts[le]);
-        const int pos = ref.fetch_add(1);
-        if (pos < 8)
-          bins[1 + base[le] * kSmallBinStride + 2 + pos] = row * kRoutes + lane;
+#pragma unroll
+      for (int iter = 0; iter < kMaxIter; ++iter) {
+        const int row = sg_id + iter * kSgPerWg;
+        if (row >= rows)
+          break;
+        const int eid = my_id[iter];
+        if (lane < kRoutes && eid >= e0 && eid < e0 + ne) {
+          const int le = eid - e0;
+          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                           sycl::access::address_space::local_space>
+              ref(counts[le]);
+          const int pos = ref.fetch_add(1);
+          const int sub_bin = pos >> 3;
+          const int sub_slot = pos & 7;
+          bins[1 + (base[le] + sub_bin) * kSmallBinStride + 2 + sub_slot] = row * kRoutes + lane;
+        }
       }
     });
   });
@@ -3498,7 +3525,7 @@ void k_ep_verify_small_mxfp4(sycl::queue &q, ExpertW w, const int *bins, int row
   constexpr int k = Up ? kLatent : kExpHidden;
   constexpr int tiles = n / kW4Width, groups = k / kW4Group;
   constexpr int split = Up ? 3 : 8;
-  const int limit = std::min(rows * kRoutes, ne);
+  const int limit = arch::nemochonk::small_moe_max_bins(rows, ne);
   q.parallel_for(
       sycl::nd_range<1>(size_t(limit) * tiles * split, split),
       [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
@@ -5479,6 +5506,7 @@ struct CardState {
   arch::nemochonk::KvMode kv_mode = arch::nemochonk::KvMode::int8_v4;
   bool dense_a8 = true;
   bool dense_stream = true;
+  int dense_stream_max_rows = 32;
   int dense_min_items = 2048;
   sycl::queue *q = nullptr;
   arch::nemochonk::CardUploadSerializer uploader;
@@ -6083,17 +6111,19 @@ void run_mat_bf16(CardState &cs, const MatW &w, const bf16 *a, float *y, int row
     }
   } else {
     int ks = 0;
-    if (!prefill && rows <= 8) {
-      if (allow_stream && cs.dense_stream)
-        dw.l2 = kernels::DenseL2::stream;
-      if (cs.dense_min_items > 0) {
-        const int tiles = w.np / 16;
-        const int groups = std::max(1, w.k / 128);
-        const int max_ks = std::min(16, cs.dense_min_items >= 4096 ? groups : std::max(1, groups / 2));
-        ks = 1;
-        while (ks * 2 <= max_ks && tiles * ks < cs.dense_min_items)
-          ks *= 2;
-      }
+    const int l2m = arch::nemochonk::select_nemo_dense_l2_mode(prefill, rows, allow_stream, cs.dense_stream,
+                                                               cs.dense_stream_max_rows);
+    if (l2m == 1)
+      dw.l2 = kernels::DenseL2::stream;
+    else if (l2m == 2)
+      dw.l2 = kernels::DenseL2::stream32;
+    if (!prefill && rows <= cs.dense_stream_max_rows && cs.dense_min_items > 0) {
+      const int tiles = w.np / 16;
+      const int groups = std::max(1, w.k / 128);
+      const int max_ks = std::min(16, cs.dense_min_items >= 4096 ? groups : std::max(1, groups / 2));
+      ks = 1;
+      while (ks * 2 <= max_ks && tiles * ks < cs.dense_min_items)
+        ks *= 2;
     }
     kernels::dense_gemm(q, rows, a, dw, y, ks);
   }
@@ -6103,8 +6133,12 @@ void run_mat_bf16_sqrelu(CardState &cs, const MatW &w, const bf16 *a, bf16 *y_bf
   auto &q = *cs.q;
   kernels::DenseWeights dw{w.data, w.scale, w.i8 ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, w.np, w.k};
   int ks = 0;
-  if (cs.dense_stream)
+  const int l2m = arch::nemochonk::select_nemo_dense_l2_mode(false, rows, true, cs.dense_stream,
+                                                             cs.dense_stream_max_rows);
+  if (l2m == 1)
     dw.l2 = kernels::DenseL2::stream;
+  else if (l2m == 2)
+    dw.l2 = kernels::DenseL2::stream32;
   if (cs.dense_min_items > 0) {
     const int tiles = w.np / 16;
     const int groups = std::max(1, w.k / 128);
@@ -6186,6 +6220,8 @@ class TpModel final : public TpStepModel {
   int ep_decode_max_rows_ = 4;
   bool ep_verify_small_ = true;
   int ep_verify_min_rows_ = 2;
+  int small_moe_max_rows_ = kSmallMoeHardMaxRows;
+  int dense_stream_max_rows_ = kSmallMoeHardMaxRows;
   bool has_mtp_ = false;
   int depth_ = 0;
   double draft_time_ = 0.0;
@@ -7306,7 +7342,8 @@ class TpModel final : public TpStepModel {
       double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
       const int hid_n = kDenseHidden / C_;
       static const bool fuse_sqrelu = env_flag("XEN_NEMO_FUSE_SQRELU", true);
-      if (fuse_sqrelu && !prefill && rows <= 8 && (b.ffn_up.np % 16) == 0 && (b.ffn_up.k % 128) == 0) {
+      if (arch::nemochonk::use_nemo_fused_sqrelu(prefill, fuse_sqrelu, rows, small_moe_max_rows_, b.ffn_up.np,
+                                                 b.ffn_up.k)) {
         run_mat_bf16_sqrelu(S, b.ffn_up, S.x_bf16, S.ff_hid_bf16, rows);
       } else {
         run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
@@ -7336,8 +7373,10 @@ class TpModel final : public TpStepModel {
       ensure(b.router_f32 != nullptr, "router_f32 required when router_bf16 is disabled");
       k_router_f32(q, S.skip, b.router_f32, S.r_logits, rows);
     }
-    const bool use_small_verify = ep_verify_small_ && rows >= ep_verify_min_rows_ && rows <= 8 &&
-                                  b.exp_up.iq_fmt == 0 && b.exp_down.iq_fmt == 0 && b.exp_up.mxfp4 && b.exp_down.mxfp4;
+    const bool all_mxfp4 =
+        (b.exp_up.iq_fmt == 0 && b.exp_down.iq_fmt == 0 && b.exp_up.mxfp4 && b.exp_down.mxfp4);
+    const bool use_small_verify = arch::nemochonk::use_nemo_small_moe(
+        prefill, ep_verify_small_, rows, ep_verify_min_rows_, small_moe_max_rows_, all_mxfp4);
     if (use_small_verify)
       k_route_top10_and_bin_small(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, S.exp_bins, rows, e0, ne);
     else
@@ -7465,7 +7504,8 @@ class TpModel final : public TpStepModel {
     if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_dn += t1 - pt0; pt0 = t1; }
     const int sh_n = kExpHidden / C_;
     static const bool fuse_sqrelu_sh = env_flag("XEN_NEMO_FUSE_SQRELU", true);
-    if (fuse_sqrelu_sh && !prefill && rows <= 8 && (b.ffn_up.np % 16) == 0 && (b.ffn_up.k % 128) == 0) {
+    if (arch::nemochonk::use_nemo_fused_sqrelu(prefill, fuse_sqrelu_sh, rows, small_moe_max_rows_, b.ffn_up.np,
+                                               b.ffn_up.k)) {
       run_mat_bf16_sqrelu(S, b.ffn_up, S.x_bf16, S.ff_hid_bf16, rows);
     } else {
       run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
@@ -9111,6 +9151,8 @@ public:
     ep_decode_max_rows_ = env_int("XEN_NEMO_EP_DECODE_MAX", 4, 1, 16);
     ep_verify_small_ = env_flag("XEN_NEMO_EP_VERIFY_SMALL", true);
     ep_verify_min_rows_ = env_int("XEN_NEMO_EP_VERIFY_MIN", 2, 2, 9);
+    small_moe_max_rows_ = env_int("XEN_NEMO_SMALL_MOE_MAX_ROWS", kSmallMoeHardMaxRows, 8, kSmallMoeHardMaxRows);
+    dense_stream_max_rows_ = env_int("XEN_NEMO_DENSE_STREAM_MAX", small_moe_max_rows_, 8, kSmallMoeHardMaxRows);
 
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     std::vector<size_t> ranks(static_cast<size_t>(C_));
@@ -9151,6 +9193,7 @@ public:
       S.kv_mode = kv_mode_;
       S.dense_a8 = dense_a8;
       S.dense_stream = env_flag("XEN_NEMO_DENSE_STREAM", true);
+      S.dense_stream_max_rows = dense_stream_max_rows_;
       S.dense_min_items = env_int("XEN_NEMO_DENSE_ITEMS", 0, 0, 8192);
       S.q = &fab_->compute(static_cast<size_t>(c));
 
@@ -9264,7 +9307,7 @@ public:
       S.dsa_idx_q = S.alloc<float>(size_t(batch_) * kIdxHeads * kIdxDim);
       S.dsa_hw = S.alloc<float>(size_t(batch_) * kIdxHeads);
       S.dsa_ranks = S.alloc<uint32_t>(size_t(dsa_tile_) * ctx_);
-      if (dsa_xmx_)
+      if (dsa_xmx_ || env_flag("XEN_NEMO_MULTI_DSA_ESIMD", true))
         S.dsa_bm = S.alloc<uint32_t>(size_t(dsa_tile_) * static_cast<size_t>((ctx_ + 15) / 16));
       S.dsa_sel = S.alloc<int32_t>(size_t(dsa_tile_) * (kDsaTop + 1));
       if (dflash_)

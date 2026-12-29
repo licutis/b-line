@@ -24,13 +24,11 @@ namespace xenithium::kernels {
 // byte e / 4); scales [k / 128][n]. k % 128 == 0.
 enum class DenseKind : uint8_t { bf16, i8, i2 };
 
-// How dense_gemm's 1-8-row calls (the decode steps of one or two streams) load the weights. keep: through L2 (L1 and L2
-// cached). stream: past L2 (L1 cached, L2 uncached), for a matrix a decode step reads once among far more bytes of other
-// weights than the 24 MiB L2 holds: its lines then no longer evict the data the step re-reads from L2 (qwen38 TP4: a
-// 1-row step -2.0 %, a 4-row step -2.5 %, 8 rows -2.8 %). Not for a matrix whose prefetched lines L1 cannot hold until
-// they are used (qwen38's lm_head read slower past L2). The same values either way; 9+ rows always load through L2
-// (the many-row forms read slower past L2).
-enum class DenseL2 : uint8_t { keep, stream };
+// How dense_gemm loads weights relative to L2.
+//   keep:     through L2 (L1 and L2 cached).
+//   stream:   past L2 (L1 cached, L2 uncached) for 1-8-row decode shapes only; 9+ rows load through L2 (sibling archs).
+//   stream32: past L2 for 1-32-row single-plane decode shapes (launch<4/8> and launch_c<16/32>); R==64 / Multi load through L2.
+enum class DenseL2 : uint8_t { keep, stream, stream32 };
 
 struct DenseWeights {
   const void *w = nullptr;        // packed tiles
@@ -96,7 +94,7 @@ sycl::event dense_gemm_bf16_out(sycl::queue &q, int rows, const sycl::ext::oneap
 sycl::event dense_gemm_accum(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *out, int out_off, int out_ld,
                              float scale, int ksplit = 0);
 
-// Fused dense_gemm + NemoChonk clipped squared-ReLU -> bf16 epilogue (rows 1..8, bf16/i8 weights).
+// Fused dense_gemm + NemoChonk clipped squared-ReLU -> bf16 epilogue (rows 1..32, bf16/i8 weights).
 // Computes bf16((16 * tanh(max(v, 0) / 16))^2) in registers, eliminating the fp32 intermediate DRAM round-trip.
 sycl::event dense_gemm_sqrelu_bf16(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x,
                                    const DenseWeights &w, sycl::ext::oneapi::bfloat16 *y, int ksplit = 0);

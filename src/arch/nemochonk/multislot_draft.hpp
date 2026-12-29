@@ -96,6 +96,94 @@ inline constexpr int gdp_rollback_tape_row(int r0, int sr, int accepted_n) {
   return r0 + (accepted_n - 1);
 }
 
+// Prototype 2 (llm-yyi.2): Pure-host small-M MoE overflow-splitting bin constants, tight worst-case bound,
+// reference binner, and DenseL2 selection helper (shared by TpModel and standalone host tests).
+inline constexpr int kNemoMoERoutes = 10;
+inline constexpr int kSmallBinCap = 8;
+inline constexpr int kSmallBinStride = 2 + kSmallBinCap; // 10: [live, local_expert, route0..route7]
+inline constexpr int kSmallMoeHardMaxRows = 32;
+
+// Exact tight worst-case bin count for rows tokens (top-10 distinct experts/token) over ne local experts
+// when each expert splits into ceil(count / 8) bins: min(rows * 10, floor((rows * 10 + 7 * ne) / 8)).
+inline constexpr int small_moe_max_bins(int rows, int ne) {
+  if (rows <= 0 || ne <= 0)
+    return 0;
+  const int routes = rows * kNemoMoERoutes;
+  return std::min(routes, (routes + (kSmallBinCap - 1) * ne) / kSmallBinCap);
+}
+
+// Pure-host mirror of k_route_top10_and_bin_small's overflow-splitting binning phase.
+// r_ids: [rows * 10] global expert IDs (e.g. -1 or 0..511); writes bins[0] = total_bins,
+// bins[1 + b*10 + 0] = live in 1..8, bins[1 + b*10 + 1] = local_expert, bins[1 + b*10 + 2..2+live-1] = flat route IDs.
+inline void small_moe_bin_host_ref(const int *r_ids, int rows, int e0, int ne, std::vector<int> &bins) {
+  std::vector<int> counts(static_cast<size_t>(ne), 0);
+  for (int row = 0; row < rows; ++row) {
+    for (int lane = 0; lane < kNemoMoERoutes; ++lane) {
+      const int eid = r_ids[row * kNemoMoERoutes + lane];
+      if (eid >= e0 && eid < e0 + ne)
+        ++counts[static_cast<size_t>(eid - e0)];
+    }
+  }
+  std::vector<int> base(static_cast<size_t>(ne), 0);
+  int total_bins = 0;
+  for (int le = 0; le < ne; ++le) {
+    const int c = counts[static_cast<size_t>(le)];
+    if (c <= 0)
+      continue;
+    base[static_cast<size_t>(le)] = total_bins;
+    total_bins += (c + kSmallBinCap - 1) / kSmallBinCap;
+  }
+  bins.assign(static_cast<size_t>(1 + total_bins * kSmallBinStride), 0);
+  bins[0] = total_bins;
+  for (int le = 0; le < ne; ++le) {
+    const int c = counts[static_cast<size_t>(le)];
+    if (c <= 0)
+      continue;
+    const int nb = (c + kSmallBinCap - 1) / kSmallBinCap;
+    const int b0 = base[static_cast<size_t>(le)];
+    for (int k = 0; k < nb; ++k) {
+      const int rem = c - k * kSmallBinCap;
+      const int lv = rem < kSmallBinCap ? rem : kSmallBinCap;
+      bins[static_cast<size_t>(1 + (b0 + k) * kSmallBinStride + 0)] = lv;
+      bins[static_cast<size_t>(1 + (b0 + k) * kSmallBinStride + 1)] = le;
+    }
+    counts[static_cast<size_t>(le)] = 0;
+  }
+  for (int row = 0; row < rows; ++row) {
+    for (int lane = 0; lane < kNemoMoERoutes; ++lane) {
+      const int eid = r_ids[row * kNemoMoERoutes + lane];
+      if (eid >= e0 && eid < e0 + ne) {
+        const int le = eid - e0;
+        const int pos = counts[static_cast<size_t>(le)]++;
+        const int sub_bin = pos >> 3;
+        const int sub_slot = pos & 7;
+        bins[static_cast<size_t>(1 + (base[static_cast<size_t>(le)] + sub_bin) * kSmallBinStride + 2 + sub_slot)] =
+            row * kNemoMoERoutes + lane;
+      }
+    }
+  }
+}
+
+// Pure-host DenseL2 mode selector matching TpModel::run_mat_bf16 / run_mat_bf16_sqrelu:
+// returns 0 = keep, 1 = stream (rows <= 8), 2 = stream32 (rows in 9..dense_stream_max_rows).
+inline constexpr int select_nemo_dense_l2_mode(bool prefill, int rows, bool allow_stream, bool dense_stream,
+                                               int dense_stream_max_rows) {
+  if (prefill || !allow_stream || !dense_stream || rows < 1 || rows > dense_stream_max_rows)
+    return 0;
+  return (rows <= 8) ? 1 : 2;
+}
+
+// Pure-host small-MoE / fused-SQRELU dispatch predicate matching submit_card_ffn_pre.
+inline constexpr bool use_nemo_small_moe(bool prefill, bool ep_verify_small, int rows, int ep_verify_min_rows,
+                                         int small_moe_max_rows, bool all_mxfp4) {
+  return !prefill && ep_verify_small && all_mxfp4 && rows >= ep_verify_min_rows && rows <= small_moe_max_rows;
+}
+
+inline constexpr bool use_nemo_fused_sqrelu(bool prefill, bool fuse_sqrelu, int rows, int small_moe_max_rows,
+                                            int np, int k) {
+  return fuse_sqrelu && !prefill && rows >= 1 && rows <= small_moe_max_rows && (np % 16) == 0 && (k % 128) == 0;
+}
+
 // Adaptive per-slot draft depth for concurrent multi-slot speculative decoding (#72).
 // - C == 1: untouched at base_depth (preserves single-slot SYCL graph fast path).
 // - C >= 2: caps depth so C * (1 + depth) <= multi_row_cap (default 16).
