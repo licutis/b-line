@@ -13,15 +13,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <sycl/sycl.hpp>
 
-#include "xenithium/kernels/rows.hpp"  // kMaxRows (kPairRows)
+#include "xenithium/kernels/comm/wire_policy.hpp"  // kPairRows, kWireLocalSlots, wire_pause, wire_local_slots_enabled
 #include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
 
 namespace xenithium::kernels {
 
 inline constexpr uint32_t kPairMailEmpty = 0xFFFFFFFFu;
-inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (rows.hpp): the inbox layout
 
 // The four-card form of the mailbox sums (qwen38 TP4). A wire whose quad is on sums over four cards by
 // recursive doubling: hop 1 with the partner (card ^ 1), hop 2 the pair's sum with the other pair (card ^ 2). Every card
@@ -134,19 +134,6 @@ struct OwnerSumCopy {
   bool host_staged() const { return flags.on() && flags.host_staged; }
   bool pair_direct() const { return pair_recv[0] && pair_recv[1] && pair_recv[2] && pair_recv[3]; }
 };
-// A flag in a wire's spin_backoff: every slot this card polls lies in its own memory (never set on a host-staged fabric). Its uncached loads see
-// the peer's stores without the system fence, which costs a few us per hop; the fence stays wherever the flag is not set.
-inline constexpr uint32_t kWireLocalSlots = 1u << 31;
-// A wire's spin_backoff as a pause in GT cycles (without the flag); `none` where it is 0.
-inline constexpr uint32_t wire_pause(uint32_t spin_backoff, uint32_t none) {
-  const uint32_t p = spin_backoff & ~kWireLocalSlots;
-  return p ? p : none;
-}
-static_assert(wire_pause(0u, 64u) == 64u);
-static_assert(wire_pause(kWireLocalSlots, 64u) == 64u);
-static_assert(wire_pause(kWireLocalSlots | 256u, 64u) == 256u);
-static_assert(wire_pause(512u, 64u) == 512u);
-
 struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
   uint32_t *peer_inbox = nullptr;  // the other card's

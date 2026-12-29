@@ -22,6 +22,7 @@
 #include "xenithium/kernels/attention/nemo_dsa_xmx.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/linear_attention/nemo_gdp_xmx.hpp"
+#include "xenithium/kernels/residual/nemo_ar_mhc.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -81,7 +82,10 @@ constexpr int kDenseHidden = 12288;
 constexpr int kExperts = 512;
 constexpr int kRoutes = 10;
 constexpr float kEps = 1e-6f;
-constexpr int kMoeArN = 4096; // 4*1024 >= kDim+kLatent(3840) -> hits reduce_i8<1024> on prefill!
+constexpr int kMoeArN = kDim + kLatent; // 3840 (15 x 256 == exact active MoE width, drops 256 dead pad cols)
+static_assert(kDim == kernels::nemo_ar_mhc::kNemoDim && kLatent == kernels::nemo_ar_mhc::kNemoLatent &&
+                  kMoeArN == kernels::nemo_ar_mhc::kNemoMoeArN && kEps == kernels::nemo_ar_mhc::kNemoEps,
+              "nemo_ar_mhc kernel constants must match tp_model.cpp");
 
 constexpr int kGdpHeadsTotal = 24;
 constexpr int kGdpKey = 128;
@@ -5375,9 +5379,8 @@ void k_ep_reduce_local(sycl::queue &q, const int *ids, const float *weights, con
 // Fused MoE reduce + pack into S.part[rows, kMoeArN] (eliminates 28 k_pack_moe_part launches & S.reduced DRAM traffic!)
 inline void k_ep_reduce_and_pack(sycl::queue &q, const int *ids, const float *weights, const float *values,
                                  const float *y_shexp, float *moe_part, int rows, int e0, int ne) {
-  static_assert(kDim % 4 == 0 && kLatent % 4 == 0 && kMoeArN % 4 == 0 && kMoeArN >= kDim + kLatent);
+  static_assert(kDim % 4 == 0 && kLatent % 4 == 0 && kMoeArN == kDim + kLatent);
   constexpr int kDim4 = kDim / 4;
-  constexpr int kEnd4 = (kDim + kLatent) / 4;
   constexpr int kAr4 = kMoeArN / 4;
   const size_t total = size_t(rows) * kAr4;
   constexpr size_t kWg = 256;
@@ -5390,7 +5393,7 @@ inline void k_ep_reduce_and_pack(sycl::queue &q, const int *ids, const float *we
     if (c4 < kDim4) {
       const auto *sh = reinterpret_cast<const sycl::float4 *>(y_shexp + size_t(r) * kDim);
       dst[c4] = sh[c4];
-    } else if (c4 < kEnd4) {
+    } else {
       const int j4 = c4 - kDim4;
       sycl::float4 sum(0.f);
       for (int k = 0; k < kRoutes; ++k) {
@@ -5402,8 +5405,6 @@ inline void k_ep_reduce_and_pack(sycl::queue &q, const int *ids, const float *we
         }
       }
       dst[c4] = sum;
-    } else {
-      dst[c4] = sycl::float4(0.f);
     }
   });
 }
@@ -6182,6 +6183,7 @@ class TpModel final : public TpStepModel {
   int ep_verify_min_rows_ = 2;
   int small_moe_max_rows_ = kSmallMoeHardMaxRows;
   int dense_stream_max_rows_ = kSmallMoeHardMaxRows;
+  bool fused_ar_mhc_on_ = true;
   bool has_mtp_ = false;
   int depth_ = 0;
   double draft_time_ = 0.0;
@@ -7581,6 +7583,8 @@ class TpModel final : public TpStepModel {
            rows >= 256 && rows <= bulk_max_rows_ && cs_[0].blocks[static_cast<size_t>(i)].exp_up.iq_fmt != 1 &&
            cs_[0].blocks[static_cast<size_t>(i)].exp_down.iq_fmt != 1);
 
+      const bool fuse_ar_mhc =
+          fused_ar_mhc_on_ && !prefill && C_ == 2 && wire_i8_ && rows >= 1 && rows <= kernels::nemo_ar_mhc::kNemoArMaxRows;
       if (do_overlap_moe) {
         // Stage A: Launch async PCIe DMA of ar_attn (3072 cols) || Routed MoE experts (reads ONLY S.skip_bf16!)
         double t_ar = prof_ ? (prof_sync_all(), prof_now_ms()) : 0.0;
@@ -7626,38 +7630,70 @@ class TpModel final : public TpStepModel {
         if (prof_) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - t_ar; }
       } else {
         double ar_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        allreduce(rows, kDim);
-        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          auto &b = S.blocks[static_cast<size_t>(i)];
-          float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
-          if (has_ffn) {
-            k_write_streams_bf16_and_read_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, b.hc_ffn_read,
-                                               b.ffn_norm, S.x_bf16, rows);
-          } else if (fuse_next) {
-            auto &nb = S.blocks[static_cast<size_t>(i + 1)];
-            float *nx_f32 = nb.is_dsa ? S.x : nullptr;
-            float *ns_f32 = router_bf16_ ? nullptr : S.skip;
-            if (next_is_moe)
-              k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                    nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
-                                                    nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
-            else
-              k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                     nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
-                                                     nullptr, nullptr, rows);
-          } else if (fuse_head_here) {
-            k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                   S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
-                                                   nullptr, nullptr, nullptr, rows);
-          } else {
-            k_write_streams_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, rows);
-            if (capture_mtp_h)
-              k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
+        if (fuse_ar_mhc) {
+          const int par = static_cast<int>(parity_++ & 1u);
+          for (int c = 0; c < C_; ++c) {
+            auto &S = cs_[static_cast<size_t>(c)];
+            auto &b = S.blocks[static_cast<size_t>(i)];
+            float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
+            if (has_ffn) {
+              kernels::nemo_ar_mhc::ar_i8_write_streams_and_read_bf16(
+                  *S.q, S.part, S.wire, par, S.streams, b.hc_attn_mix, b.hc_attn_write, b.hc_ffn_read, b.ffn_norm,
+                  S.x_bf16, rows);
+            } else if (fuse_next) {
+              auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+              float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+              float *ns_f32 = router_bf16_ ? nullptr : S.skip;
+              kernels::nemo_ar_mhc::ar_i8_write_streams_and_next(
+                  *S.q, S.part, S.wire, par, S.streams, b.hc_attn_mix, b.hc_attn_write, nb.hc_attn_read, nb.attn_norm,
+                  nx_f32, S.x_bf16, next_is_moe ? nb.hc_moe_read : nullptr, next_is_moe ? nb.ffn_pre_exp_norm : nullptr,
+                  ns_f32, next_is_moe ? S.skip_bf16 : nullptr, rows, next_is_moe);
+            } else if (fuse_head_here) {
+              kernels::nemo_ar_mhc::ar_i8_write_streams_and_next(
+                  *S.q, S.part, S.wire, par, S.streams, b.hc_attn_mix, b.hc_attn_write, S.hc_head_read, S.output_norm,
+                  hf32, S.head_x_bf16, nullptr, nullptr, nullptr, nullptr, rows, false);
+            } else {
+              kernels::nemo_ar_mhc::ar_i8_write_streams_only(
+                  *S.q, S.part, S.wire, par, S.streams, b.hc_attn_mix, b.hc_attn_write, rows);
+              if (capture_mtp_h)
+                k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
+            }
           }
+          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.ar_attn += prof_now_ms() - ar_t0; }
+        } else {
+          allreduce(rows, kDim);
+          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
+          for (int c = 0; c < C_; ++c) {
+            auto &S = cs_[static_cast<size_t>(c)];
+            auto &b = S.blocks[static_cast<size_t>(i)];
+            float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
+            if (has_ffn) {
+              k_write_streams_bf16_and_read_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, b.hc_ffn_read,
+                                                 b.ffn_norm, S.x_bf16, rows);
+            } else if (fuse_next) {
+              auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+              float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+              float *ns_f32 = router_bf16_ ? nullptr : S.skip;
+              if (next_is_moe)
+                k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
+                                                      nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                      nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
+              else
+                k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
+                                                       nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
+                                                       nullptr, nullptr, rows);
+            } else if (fuse_head_here) {
+              k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
+                                                     S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
+                                                     nullptr, nullptr, nullptr, rows);
+            } else {
+              k_write_streams_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, rows);
+              if (capture_mtp_h)
+                k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
+            }
+          }
+          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
         }
-        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
         if (!has_ffn && fuse_head_here)
           head_pre_read = true;
         if (!has_ffn) {
@@ -7667,64 +7703,114 @@ class TpModel final : public TpStepModel {
         for (int c = 0; c < C_; ++c)
           submit_card_ffn_pre(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)], rows,
                               prefill);
-        double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        allreduce(rows, is_moe ? (rows == 1 ? (kDim + kLatent) : kMoeArN) : kDim);
-        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
         if (is_moe) {
-          for (int c = 0; c < C_; ++c) {
-            auto &S = cs_[static_cast<size_t>(c)];
-            auto &b = S.blocks[static_cast<size_t>(i)];
-            k_rms_moe_reduced_bf16(*S.q, S.ar_out, b.ffn_routed_norm, S.red_bf16, rows);
-            run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
+          double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+          if (fuse_ar_mhc) {
+            const int par = static_cast<int>(parity_++ & 1u);
+            for (int c = 0; c < C_; ++c) {
+              auto &S = cs_[static_cast<size_t>(c)];
+              auto &b = S.blocks[static_cast<size_t>(i)];
+              kernels::nemo_ar_mhc::ar_i8_moe_and_rms_bf16(
+                  *S.q, S.part, S.wire, par, b.ffn_routed_norm, S.ar_out, S.red_bf16, rows);
+            }
+            if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
+            for (int c = 0; c < C_; ++c) {
+              auto &S = cs_[static_cast<size_t>(c)];
+              auto &b = S.blocks[static_cast<size_t>(i)];
+              run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
+            }
+            if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.lat_up += prof_now_ms() - ar2_t0; }
+          } else {
+            allreduce(rows, kMoeArN);
+            if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
+            for (int c = 0; c < C_; ++c) {
+              auto &S = cs_[static_cast<size_t>(c)];
+              auto &b = S.blocks[static_cast<size_t>(i)];
+              k_rms_moe_reduced_bf16(*S.q, S.ar_out, b.ffn_routed_norm, S.red_bf16, rows);
+              run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
+            }
+            if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.lat_up += prof_now_ms() - ar2_t0; }
           }
-          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
+        } else if (!fuse_ar_mhc) {
+          double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+          allreduce(rows, kDim);
+          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - ar2_t0; }
         }
       }
       double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        auto &b = S.blocks[static_cast<size_t>(i)];
-        float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
-        if (fuse_next) {
-          auto &nb = S.blocks[static_cast<size_t>(i + 1)];
-          float *nx_f32 = nb.is_dsa ? S.x : nullptr;
-          float *ns_f32 = router_bf16_ ? nullptr : S.skip;
-          if (!is_moe && !next_is_moe)
-            k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
-                                                   nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
-                                                   nullptr, nullptr, rows);
-          else if (!is_moe && next_is_moe)
-            k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
-                                                  nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
-                                                  nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
-          else if (is_moe && !next_is_moe)
-            k_write_streams_and_next<true, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
-                                                  nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
-                                                  nullptr, nullptr, rows);
-          else
-            k_write_streams_and_next<true, true>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
-                                                 nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
-                                                 nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
-        } else if (fuse_head_here) {
-          if (is_moe)
-            k_write_streams_and_next<true, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
-                                                  S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
-                                                  nullptr, nullptr, nullptr, rows);
-          else
-            k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
-                                                   S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
-                                                   nullptr, nullptr, nullptr, rows);
-          head_pre_read = true;
-        } else {
-          if (is_moe)
-            k_add_moe_and_write_streams(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed, rows);
-          else
-            k_write_streams_bf16(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, rows);
-          if (capture_mtp_h && !has_next && i + 1 == layer_hi)
-            k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
+      if (!is_moe && fuse_ar_mhc) {
+        const int par = static_cast<int>(parity_++ & 1u);
+        for (int c = 0; c < C_; ++c) {
+          auto &S = cs_[static_cast<size_t>(c)];
+          auto &b = S.blocks[static_cast<size_t>(i)];
+          float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
+          if (fuse_next) {
+            auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+            float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+            float *ns_f32 = router_bf16_ ? nullptr : S.skip;
+            kernels::nemo_ar_mhc::ar_i8_write_streams_and_next(
+                *S.q, S.part, S.wire, par, S.streams, b.hc_ffn_mix, b.hc_ffn_write, nb.hc_attn_read, nb.attn_norm,
+                nx_f32, S.x_bf16, next_is_moe ? nb.hc_moe_read : nullptr, next_is_moe ? nb.ffn_pre_exp_norm : nullptr,
+                ns_f32, next_is_moe ? S.skip_bf16 : nullptr, rows, next_is_moe);
+          } else if (fuse_head_here) {
+            kernels::nemo_ar_mhc::ar_i8_write_streams_and_next(
+                *S.q, S.part, S.wire, par, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.hc_head_read, S.output_norm,
+                hf32, S.head_x_bf16, nullptr, nullptr, nullptr, nullptr, rows, false);
+            head_pre_read = true;
+          } else {
+            kernels::nemo_ar_mhc::ar_i8_write_streams_only(
+                *S.q, S.part, S.wire, par, S.streams, b.hc_ffn_mix, b.hc_ffn_write, rows);
+            if (capture_mtp_h && !has_next && i + 1 == layer_hi)
+              k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
+          }
         }
+        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - ar2_t0; }
+      } else {
+        for (int c = 0; c < C_; ++c) {
+          auto &S = cs_[static_cast<size_t>(c)];
+          auto &b = S.blocks[static_cast<size_t>(i)];
+          float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
+          if (fuse_next) {
+            auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+            float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+            float *ns_f32 = router_bf16_ ? nullptr : S.skip;
+            if (!is_moe && !next_is_moe)
+              k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
+                                                     nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
+                                                     nullptr, nullptr, rows);
+            else if (!is_moe && next_is_moe)
+              k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
+                                                    nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                    nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
+            else if (is_moe && !next_is_moe)
+              k_write_streams_and_next<true, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
+                                                    nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
+                                                    nullptr, nullptr, rows);
+            else
+              k_write_streams_and_next<true, true>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
+                                                   nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                   nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
+          } else if (fuse_head_here) {
+            if (is_moe)
+              k_write_streams_and_next<true, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed,
+                                                    S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
+                                                    nullptr, nullptr, nullptr, rows);
+            else
+              k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
+                                                     S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
+                                                     nullptr, nullptr, nullptr, rows);
+            head_pre_read = true;
+          } else {
+            if (is_moe)
+              k_add_moe_and_write_streams(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, S.routed, rows);
+            else
+              k_write_streams_bf16(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, rows);
+            if (capture_mtp_h && !has_next && i + 1 == layer_hi)
+              k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
+          }
+        }
+        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
       }
-      if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
       capture_block_taps(i, rows, prefill);
     }
 
@@ -9014,6 +9100,7 @@ public:
     ep_verify_min_rows_ = env_int("XEN_NEMO_EP_VERIFY_MIN", 2, 2, 9);
     small_moe_max_rows_ = env_int("XEN_NEMO_SMALL_MOE_MAX_ROWS", kSmallMoeHardMaxRows, 8, kSmallMoeHardMaxRows);
     dense_stream_max_rows_ = env_int("XEN_NEMO_DENSE_STREAM_MAX", small_moe_max_rows_, 8, kSmallMoeHardMaxRows);
+    fused_ar_mhc_on_ = kernels::nemo_ar_mhc::nemo_fused_ar_mhc_enabled(std::getenv("XEN_NEMO_FUSED_AR_MHC"));
 
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     std::vector<size_t> ranks(static_cast<size_t>(C_));
@@ -9256,6 +9343,8 @@ public:
       ensure(emb_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
     };
 
+    const bool wire_local = kernels::wire_local_slots_enabled(fab_->all_direct_peer(), std::getenv("XEN_WIRE_LOCAL_SLOTS"));
+    const uint32_t wire_sb = kernels::wire_spin_backoff(fab_->spin_backoff(), fab_->all_direct_peer(), std::getenv("XEN_WIRE_LOCAL_SLOTS"));
     if (C_ > 1) {
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -9271,7 +9360,7 @@ public:
         S.wire.error = S.wire_err;
         S.wire.i8 = wire_i8_;
         S.wire.bf16 = wire_bf16_;
-        S.wire.spin_backoff = fab_->spin_backoff();
+        S.wire.spin_backoff = wire_sb;
         kernels::pair_wire_init(*S.q, kMoeArN, S.inbox, C_).wait_and_throw();
         if (S.hop1_inbox)
           kernels::pair_wire_init(*S.q, kMoeArN, S.hop1_inbox, 2).wait_and_throw();
@@ -9416,6 +9505,7 @@ public:
       dop.slots = num_slots_;
       dop.rows = dflash_row_cap();
       dop.prefill_rows = batch_; // the ceiling: fit_batch runs once the drafter is on the cards
+      dop.local_poll = wire_local;
       dop.ctx_defer = cfg.dflash_defer;
       const bool has_iq_experts =
           (iq3s_tensors_.load() + iq2s_tensors_.load() + iq2xxs_tensors_.load()) > 0;
@@ -9518,7 +9608,7 @@ public:
           S.df_pf_wire.error = S.wire_err;
           S.df_pf_wire.rows_max = batch_;
           S.df_pf_wire.n_max = kDim;
-          S.df_pf_wire.spin_backoff = fab_->spin_backoff();
+          S.df_pf_wire.spin_backoff = wire_sb;
           S.df_pf_wire.i8 = (C_ == 2) && wire_i8_;
           S.df_pf_wire.bf16 = wire_bf16_;
           kernels::pair_rows_wire_init(*S.q, batch_, kDim, S.df_pf_inbox, C_).wait_and_throw();
