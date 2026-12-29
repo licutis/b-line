@@ -1651,20 +1651,20 @@ void run_gdp_kernels(sycl::queue &q, int rows, const float *qkvg, const float *a
 //   Kernel 1: Fused conv1d + history update (+ optional hist_tape skipping j == sr-1) + in-register Q/K L2 norm + decay/beta.
 //   Kernel 2: Fused 2-col/thread ESIMD state recurrence (bit-exact esimd_dot128_sg16) + optional state_tape (skipping j == sr-1)
 //             + gate + in-SLM per-head RMSNorm -> result_bf16 directly.
+// Slot-ID-agnostic: reads seg_slot/seg_row0/seg_rows live from device descriptor `desc` (8 B pointer, zero by-value alloca).
 template <int LH, bool WriteTape>
 void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_in, const float *conv_w,
                             const float *a, const float *dt, const float *norm, float *history_base,
                             float *state_base, float *hist_tape, float *state_tape, float *cout, float *decay,
-                            float *beta, bf16 *result_bf16, TpSlotMap smap) {
+                            float *beta, bf16 *result_bf16, const arch::nemochonk::TpMultiStepDesc *desc,
+                            int rows, int n_segs) {
   constexpr int q_w = LH * kGdpKey;
   constexpr int v_w = LH * kGdpVal;
   constexpr int ch = (1 + kGdpUpdates) * q_w + kGdpUpdates * v_w;
   constexpr int stride_qkvg = ch + v_w;
   constexpr int ab_stride = ((4 * LH + 15) / 16) * 16;
   constexpr int v_off = (1 + kGdpUpdates) * q_w;
-  const int rows = smap.count;
-  const int n_segs = smap.n_segs;
-  if (rows <= 0 || n_segs <= 0)
+  if (rows <= 0 || n_segs <= 0 || !desc)
     return;
   const size_t hist_sz = 3 * size_t(ch);
   const size_t state_sz = size_t(v_w) * kGdpKey;
@@ -1694,9 +1694,9 @@ void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_i
     }
     const int seg = g / kChGroups;
     const int cg = g % kChGroups;
-    const int sl = smap.seg_slot[seg];
-    const int r0 = smap.seg_row0[seg];
-    const int sr = smap.seg_rows[seg];
+    const int sl = desc->seg_slot[seg];
+    const int r0 = static_cast<int>(desc->seg_row0[seg]);
+    const int sr = static_cast<int>(desc->seg_rows[seg]);
     if (sr <= 0)
       return;
     const int i = cg * 128 + lane;
@@ -1741,9 +1741,9 @@ void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_i
     const int seg = g / LH;
     const int h = g % LH;
     const int lid = static_cast<int>(it.get_local_id(0));
-    const int sl = smap.seg_slot[seg];
-    const int r0 = smap.seg_row0[seg];
-    const int sr = smap.seg_rows[seg];
+    const int sl = desc->seg_slot[seg];
+    const int r0 = static_cast<int>(desc->seg_row0[seg]);
+    const int sr = static_cast<int>(desc->seg_rows[seg]);
     if (sr <= 0)
       return;
     const int col0 = h * kGdpVal + lid * 2;
@@ -1812,15 +1812,16 @@ void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_i
   });
 }
 
-// Batched multi-slot GDP decode (1 token per active slot across smap.count distinct slots)
+// Batched multi-slot GDP decode (1 token per active slot across `rows` distinct slots; slot-ID-agnostic via `desc`)
 template <int LH>
 void k_gdp_step_multi(sycl::queue &q, const float *qkvg, const float *ab_in, const float *conv_w, const float *a,
                       const float *dt, const float *norm, float *history_base, float *state_base, float *cout,
-                      float *decay, float *beta, float *result, bf16 *result_bf16, TpSlotMap smap) {
+                      float *decay, float *beta, float *result, bf16 *result_bf16,
+                      const arch::nemochonk::TpMultiStepDesc *desc, int rows, int n_segs) {
   static const bool use_multi_gdp_esimd = env_flag("XEN_NEMO_MULTI_GDP_ESIMD", true);
   if (use_multi_gdp_esimd) {
     k_gdp_fused_multi_impl<LH, false>(q, qkvg, ab_in, conv_w, a, dt, norm, history_base, state_base, nullptr, nullptr,
-                                      cout, decay, beta, result_bf16, smap);
+                                      cout, decay, beta, result_bf16, desc, rows, n_segs);
     return;
   }
   constexpr int q_w = LH * kGdpKey;
@@ -1829,14 +1830,13 @@ void k_gdp_step_multi(sycl::queue &q, const float *qkvg, const float *ab_in, con
   constexpr int stride_qkvg = ch + v_w;
   constexpr int ab_stride = ((4 * LH + 15) / 16) * 16;
   constexpr int v_off = (1 + kGdpUpdates) * q_w;
-  const int rows = smap.count;
   const size_t hist_stride = 3 * size_t(ch);
   const size_t state_stride = size_t(v_w) * kGdpKey;
 
   q.parallel_for(sycl::range<1>(size_t(rows) * ch), [=](sycl::id<1> id) {
     const int idx = static_cast<int>(id[0]);
     const int r = idx / ch, i = idx % ch;
-    float *h = history_base + size_t(smap.slot[r]) * hist_stride;
+    float *h = history_base + size_t(desc->row_slot[r]) * hist_stride;
     const float h0 = h[i], h1 = h[ch + i], h2 = h[2 * ch + i];
     const float cur = qkvg[size_t(r) * stride_qkvg + i];
     const float *cw = conv_w + size_t(i) * 4;
@@ -1881,7 +1881,7 @@ void k_gdp_step_multi(sycl::queue &q, const float *qkvg, const float *ab_in, con
                    const int col = flat % v_w;
                    const int h = col / kGdpVal;
                    const int lane = static_cast<int>(sg.get_local_linear_id());
-                   float *sp = state_base + size_t(smap.slot[r]) * state_stride + size_t(col) * kGdpKey + lane;
+                   float *sp = state_base + size_t(desc->row_slot[r]) * state_stride + size_t(col) * kGdpKey + lane;
                    float acc[span];
 #pragma unroll
                    for (int k = 0; k < span; ++k)
@@ -2266,18 +2266,19 @@ void k_gdp_verify_tape(sycl::queue &q, const float *qkvg, const float *ab_in, co
   });
 }
 
-// Batched multi-slot GDP verify with per-row device rollback tape (v1.4.3 #72).
+// Batched multi-slot GDP verify with per-row device rollback tape (v1.4.3 #72; slot-ID-agnostic via `desc`).
 // Distinct slots run in parallel across work-groups; each segment steps sequentially across its rows
 // [seg_row0[seg], seg_row0[seg] + seg_rows[seg]) and snapshots post-row history/state into tape[r].
 template <int LH>
 void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_in, const float *conv_w,
                              const float *a, const float *dt, const float *norm, float *history_base,
                              float *state_base, float *hist_tape, float *state_tape, float *cout, float *decay,
-                             float *beta, float *result, bf16 *result_bf16, TpSlotMap smap) {
+                             float *beta, float *result, bf16 *result_bf16,
+                             const arch::nemochonk::TpMultiStepDesc *desc, int rows, int n_segs) {
   static const bool use_multi_gdp_esimd = env_flag("XEN_NEMO_MULTI_GDP_ESIMD", true);
   if (use_multi_gdp_esimd) {
     k_gdp_fused_multi_impl<LH, true>(q, qkvg, ab_in, conv_w, a, dt, norm, history_base, state_base, hist_tape,
-                                     state_tape, cout, decay, beta, result_bf16, smap);
+                                     state_tape, cout, decay, beta, result_bf16, desc, rows, n_segs);
     return;
   }
   constexpr int q_w = LH * kGdpKey;
@@ -2286,8 +2287,6 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
   constexpr int stride_qkvg = ch + v_w;
   constexpr int ab_stride = ((4 * LH + 15) / 16) * 16;
   constexpr int v_off = (1 + kGdpUpdates) * q_w;
-  const int rows = smap.count;
-  const int n_segs = smap.n_segs;
   const size_t hist_sz = 3 * size_t(ch);
   const size_t state_sz = size_t(v_w) * kGdpKey;
 
@@ -2295,9 +2294,9 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
   q.parallel_for(sycl::range<1>(size_t(n_segs) * ch), [=](sycl::id<1> id) {
     const int idx = static_cast<int>(id[0]);
     const int seg = idx / ch, i = idx % ch;
-    const int sl = smap.seg_slot[seg];
-    const int r0 = smap.seg_row0[seg];
-    const int sr = smap.seg_rows[seg];
+    const int sl = desc->seg_slot[seg];
+    const int r0 = static_cast<int>(desc->seg_row0[seg]);
+    const int sr = static_cast<int>(desc->seg_rows[seg]);
     if (sr <= 0) return;
     float *h = history_base + size_t(sl) * hist_sz;
     float h0 = h[i], h1 = h[ch + i], h2 = h[2 * ch + i];
@@ -2356,9 +2355,9 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
                    const int col = flat % v_w;
                    const int h = col / kGdpVal;
                    const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const int sl = smap.seg_slot[seg];
-                   const int r0 = smap.seg_row0[seg];
-                   const int sr = smap.seg_rows[seg];
+                   const int sl = desc->seg_slot[seg];
+                   const int r0 = static_cast<int>(desc->seg_row0[seg]);
+                   const int sr = static_cast<int>(desc->seg_rows[seg]);
                    if (sr <= 0) return;
                    float *sp = state_base + size_t(sl) * state_sz + size_t(col) * kGdpKey + lane;
                    float acc[span];
@@ -2413,12 +2412,7 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
   });
 }
 
-struct TpSegPos {
-  int32_t p[arch::nemochonk::kMaxSlots];
-};
-
-// By-value device upload of per-segment starting positions S.pos_d[0..n-1].
-// Eliminates async stack-pointer memcpy use-after-return hazards when verify() returns before queue drain.
+// By-value device upload of single-slot tree-verify metadata.
 struct TpTreeMeta16 {
   int32_t parent[kMaxTreeVerifyRows];
   uint32_t mask[kMaxTreeVerifyRows];
@@ -2430,13 +2424,6 @@ void k_set_tree_meta(sycl::queue &q, int32_t *parent_d, uint32_t *mask_d, TpTree
       parent_d[r] = meta.parent[r];
       mask_d[r] = meta.mask[r];
     }
-  });
-}
-
-inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos vals, int n) {
-  if (n <= 0) return;
-  q.parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> i) {
-    pos_d[i[0]] = vals.p[i[0]];
   });
 }
 
@@ -2488,9 +2475,12 @@ inline void k_gdp_rollback_all_layers(sycl::queue &q, float *const *hist_ptrs, f
 struct TpHalfKV {
   sycl::half *keys = nullptr, *values = nullptr;
   size_t base_off = 0;
-  TpHalfKV slice(size_t off) const { return {keys, values, off}; }
-  float key(int p, int i) const { return float(keys[(base_off + size_t(p)) * kDsaDim + i]); }
-  float value(int p, int i) const { return float(values[(base_off + size_t(p)) * kDsaDim + i]); }
+  const uint64_t *base_off_d = nullptr;
+  TpHalfKV slice(size_t off) const { return {keys, values, off, nullptr}; }
+  TpHalfKV slice_dev(const uint64_t *off_d) const { return {keys, values, 0, off_d}; }
+  size_t resolved_base() const { return base_off_d ? static_cast<size_t>(*base_off_d) : base_off; }
+  float key(int p, int i) const { return float(keys[(resolved_base() + size_t(p)) * kDsaDim + i]); }
+  float value(int p, int i) const { return float(values[(resolved_base() + size_t(p)) * kDsaDim + i]); }
 };
 
 struct TpPackedKV {
@@ -2499,10 +2489,16 @@ struct TpPackedKV {
   float *ks = nullptr;
   bf16 *vs = nullptr;
   size_t base_off = 0;
-  TpPackedKV slice(size_t off) const { return {keys, values, ks, vs, off}; }
-  float key(int p, int i) const { return float(keys[(base_off + size_t(p)) * kDsaDim + i]) * ks[base_off + size_t(p)]; }
+  const uint64_t *base_off_d = nullptr;
+  TpPackedKV slice(size_t off) const { return {keys, values, ks, vs, off, nullptr}; }
+  TpPackedKV slice_dev(const uint64_t *off_d) const { return {keys, values, ks, vs, 0, off_d}; }
+  size_t resolved_base() const { return base_off_d ? static_cast<size_t>(*base_off_d) : base_off; }
+  float key(int p, int i) const {
+    const size_t tp = resolved_base() + size_t(p);
+    return float(keys[tp * kDsaDim + i]) * ks[tp];
+  }
   float value(int p, int i) const {
-    const size_t tp = base_off + size_t(p);
+    const size_t tp = resolved_base() + size_t(p);
     const int code = (values[tp * 128 + i / 2] >> (4 * (i & 1))) & 15;
     return float((code ^ 8) - 8) * float(vs[tp * 8 + i / 32]);
   }
@@ -2515,14 +2511,17 @@ struct TpInt4KV {
   bf16 *ks = nullptr;        // [slots * ctx * 4]
   bf16 *vs = nullptr;        // [slots * ctx * 4]
   size_t base_off = 0;
-  TpInt4KV slice(size_t off) const { return {keys, values, ks, vs, off}; }
+  const uint64_t *base_off_d = nullptr;
+  TpInt4KV slice(size_t off) const { return {keys, values, ks, vs, off, nullptr}; }
+  TpInt4KV slice_dev(const uint64_t *off_d) const { return {keys, values, ks, vs, 0, off_d}; }
+  size_t resolved_base() const { return base_off_d ? static_cast<size_t>(*base_off_d) : base_off; }
   float key(int p, int i) const {
-    const size_t tp = base_off + size_t(p);
+    const size_t tp = resolved_base() + size_t(p);
     const int code = (keys[tp * 128 + i / 2] >> (4 * (i & 1))) & 15;
     return float((code ^ 8) - 8) * float(ks[tp * 4 + i / 64]);
   }
   float value(int p, int i) const {
-    const size_t tp = base_off + size_t(p);
+    const size_t tp = resolved_base() + size_t(p);
     const int code = (values[tp * 128 + i / 2] >> (4 * (i & 1))) & 15;
     return float((code ^ 8) - 8) * float(vs[tp * 4 + i / 64]);
   }
@@ -2576,14 +2575,6 @@ class NemoWht64EsimdK;
 class NemoInt4KvAppendEsimdK;
 class NemoInt4KvAppendMultiEsimdK;
 
-struct TpDsaAppendMeta {
-  size_t base_off[arch::nemochonk::kMaxSlots];
-  int32_t seg_p0[arch::nemochonk::kMaxSlots];
-  uint8_t row_seg[arch::nemochonk::kMaxMultiVerifyRows];
-  uint8_t row_off[arch::nemochonk::kMaxMultiVerifyRows];
-};
-static_assert(sizeof(TpDsaAppendMeta) <= 256, "TpDsaAppendMeta must stay small for Level Zero args");
-
 // In-place WHT-64 rotation on [n_vecs, 256] float buffer (4 independent 64-dim blocks per vector)
 void k_wht64_vecs(sycl::queue &q, float *vecs, int n_vecs) {
   static const bool wht_esimd = []() {
@@ -2619,7 +2610,7 @@ void k_int4_kv_append_d(sycl::queue &q, TpInt4KV out, const float *key, const fl
         sycl::nd_range<1>(size_t(rows) * 4u, 4u), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int row = static_cast<int>(it.get_group(0));
           const int grp = static_cast<int>(it.get_local_id(0));
-          const size_t p = out.base_off + size_t((pos_d ? *pos_d : pos_imm) + row);
+          const size_t p = out.resolved_base() + size_t((pos_d ? *pos_d : pos_imm) + row);
           const esimd::simd<float, 64> kv =
               wht64_esimd(esimd::block_load<float, 64>(key + size_t(row) * kv_stride + grp * 64));
           const esimd::simd<float, 64> vp = esimd::block_load<float, 64>(value + size_t(row) * kv_stride + grp * 64);
@@ -2649,7 +2640,7 @@ void k_int4_kv_append_d(sycl::queue &q, TpInt4KV out, const float *key, const fl
     namespace math = sycl::ext::intel::math;
     const int row = static_cast<int>(idx[0] / 4);
     const int grp = static_cast<int>(idx[0] % 4);
-    const size_t p = out.base_off + size_t((pos_d ? *pos_d : pos_imm) + row);
+    const size_t p = out.resolved_base() + size_t((pos_d ? *pos_d : pos_imm) + row);
     const float *kp = key + size_t(row) * kv_stride + grp * 64;
     const float *vp = value + size_t(row) * kv_stride + grp * 64;
     float kv[64];
@@ -2680,12 +2671,13 @@ void k_int4_kv_append_d(sycl::queue &q, TpInt4KV out, const float *key, const fl
 }
 
 void k_layer_norm_fp8_d(sycl::queue &q, const float *x, const float *scale, const float *bias, uint8_t *dst_base,
-                        const int32_t *pos_d, size_t base_off, int rows) {
+                        const int32_t *pos_d, size_t base_off, int rows, const uint64_t *base_off_d = nullptr) {
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * kDsaWG, kDsaWG), [=](sycl::nd_item<1> it) {
     const int i = static_cast<int>(it.get_local_linear_id());
     const int r = static_cast<int>(it.get_group_linear_id());
+    const size_t bo = base_off_d ? static_cast<size_t>(*base_off_d) : base_off;
     const size_t src_off = static_cast<size_t>(r) * kIdxDim;
-    const size_t dst_off = (base_off + (pos_d ? static_cast<size_t>(*pos_d + r) : static_cast<size_t>(r))) * kIdxDim;
+    const size_t dst_off = (bo + (pos_d ? static_cast<size_t>(*pos_d + r) : static_cast<size_t>(r))) * kIdxDim;
     const auto group = it.get_group();
     float s = 0.f;
     for (int j = i; j < kIdxDim; j += kDsaWG)
@@ -2702,10 +2694,10 @@ void k_layer_norm_fp8_d(sycl::queue &q, const float *x, const float *scale, cons
   });
 }
 
-// Batched multi-slot rotated INT4 KV append across all `rows` in one launch (graph-safe via pos_d[sg], 64-bit slab base_off).
-void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, const float *value, const int32_t *pos_d,
-                            TpDsaAppendMeta meta, int rows, int kv_stride = kDsaDim) {
-  if (rows <= 0 || rows > arch::nemochonk::kMaxMultiVerifyRows)
+// Batched multi-slot rotated INT4 KV append across all `rows` in one launch (slot/slab-agnostic via device `desc`).
+void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, const float *value,
+                            const arch::nemochonk::TpMultiStepDesc *desc, int rows, int kv_stride = kDsaDim) {
+  if (rows <= 0 || rows > arch::nemochonk::kMaxMultiVerifyRows || !desc)
     return;
   static const bool wht_esimd = []() {
     const char *e = std::getenv("XEN_NEMO_DSA_WHT_ESIMD");
@@ -2716,9 +2708,9 @@ void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, cons
         sycl::nd_range<1>(size_t(rows) * 4u, 4u), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int row = static_cast<int>(it.get_group(0));
           const int grp = static_cast<int>(it.get_local_id(0));
-          const int sg = static_cast<int>(meta.row_seg[row]);
-          const int j = static_cast<int>(meta.row_off[row]);
-          const size_t p = meta.base_off[sg] + size_t((pos_d ? pos_d[sg] : meta.seg_p0[sg]) + j);
+          const int sg = static_cast<int>(desc->row_seg[row]);
+          const int j = static_cast<int>(desc->row_off[row]);
+          const size_t p = static_cast<size_t>(desc->slot_base_tok[sg]) + size_t(desc->pos[sg] + j);
           const esimd::simd<float, 64> kv =
               wht64_esimd(esimd::block_load<float, 64>(key + size_t(row) * kv_stride + grp * 64));
           const esimd::simd<float, 64> vp = esimd::block_load<float, 64>(value + size_t(row) * kv_stride + grp * 64);
@@ -2747,9 +2739,9 @@ void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, cons
     namespace math = sycl::ext::intel::math;
     const int row = static_cast<int>(idx[0] / 4);
     const int grp = static_cast<int>(idx[0] % 4);
-    const int sg = static_cast<int>(meta.row_seg[row]);
-    const int j = static_cast<int>(meta.row_off[row]);
-    const size_t p = meta.base_off[sg] + size_t((pos_d ? pos_d[sg] : meta.seg_p0[sg]) + j);
+    const int sg = static_cast<int>(desc->row_seg[row]);
+    const int j = static_cast<int>(desc->row_off[row]);
+    const size_t p = static_cast<size_t>(desc->slot_base_tok[sg]) + size_t(desc->pos[sg] + j);
     const float *kp = key + size_t(row) * kv_stride + grp * 64;
     const float *vp = value + size_t(row) * kv_stride + grp * 64;
     float kv[64];
@@ -2779,19 +2771,19 @@ void k_int4_kv_append_multi(sycl::queue &q, TpInt4KV out, const float *key, cons
   });
 }
 
-// Batched multi-slot FP8 indexer key layer norm + store across all `rows` in one launch.
+// Batched multi-slot FP8 indexer key layer norm + store across all `rows` in one launch (slot/slab-agnostic via `desc`).
 void k_layer_norm_fp8_multi(sycl::queue &q, const float *x, const float *scale, const float *bias, uint8_t *dst_base,
-                            const int32_t *pos_d, TpDsaAppendMeta meta, int rows) {
-  if (rows <= 0 || rows > arch::nemochonk::kMaxMultiVerifyRows)
+                            const arch::nemochonk::TpMultiStepDesc *desc, int rows) {
+  if (rows <= 0 || rows > arch::nemochonk::kMaxMultiVerifyRows || !desc)
     return;
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * kDsaWG, kDsaWG), [=](sycl::nd_item<1> it) {
     const int i = static_cast<int>(it.get_local_linear_id());
     const int r = static_cast<int>(it.get_group_linear_id());
-    const int sg = static_cast<int>(meta.row_seg[r]);
-    const int j = static_cast<int>(meta.row_off[r]);
+    const int sg = static_cast<int>(desc->row_seg[r]);
+    const int j = static_cast<int>(desc->row_off[r]);
     const size_t src_off = static_cast<size_t>(r) * kIdxDim;
     const size_t dst_off =
-        (meta.base_off[sg] + static_cast<size_t>((pos_d ? pos_d[sg] : meta.seg_p0[sg]) + j)) * kIdxDim;
+        (static_cast<size_t>(desc->slot_base_tok[sg]) + static_cast<size_t>(desc->pos[sg] + j)) * kIdxDim;
     const auto group = it.get_group();
     float s = 0.f;
     for (int k = i; k < kIdxDim; k += kDsaWG)
@@ -2810,7 +2802,7 @@ void k_layer_norm_fp8_multi(sycl::queue &q, const float *x, const float *scale, 
 
 void k_index_scores_fp8_d(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
                           uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows, int stride,
-                          const uint32_t *tree_mask_d = nullptr, int row_off = 0) {
+                          const uint32_t *tree_mask_d = nullptr, int row_off = 0, const uint64_t *base_off_d = nullptr) {
   constexpr int rpg = kDsaWG / kDsaSG;
   const int max_tok = pos_d ? bucket_max : (pos_imm + row_off + rows);
   const size_t groups = static_cast<size_t>((max_tok + rpg - 1) / rpg);
@@ -2831,10 +2823,11 @@ void k_index_scores_fp8_d(sycl::queue &q, const float *query, const uint8_t *key
                        ranks[size_t(r) * stride + token] = 0u;
                      return;
                    }
+                   const size_t ktok = (base_off_d ? static_cast<size_t>(*base_off_d) : size_t(0)) + size_t(token);
                    // Each key is decoded once for all heads: the decode costs more than the multiply-adds (PR #83).
                    float dots[kIdxHeads] = {};
                    for (int j = lane; j < kIdxDim; j += kDsaSG) {
-                     const float key = fp8_e4m3_to_f32_dev(keys[size_t(token) * kIdxDim + j]);
+                     const float key = fp8_e4m3_to_f32_dev(keys[ktok * kIdxDim + j]);
                      for (int ih = 0; ih < kIdxHeads; ++ih)
                        dots[ih] += query[(r * kIdxHeads + ih) * kIdxDim + j] * key;
                    }
@@ -2852,12 +2845,13 @@ void k_index_scores_fp8_d(sycl::queue &q, const float *query, const uint8_t *key
 
 template <int N, class Output>
 void k_layer_norm_d(sycl::queue &q, const float *x, const float *scale, const float *bias, Output *dst_base,
-                    const int32_t *pos_d, int rows) {
+                    const int32_t *pos_d, int rows, const uint64_t *base_off_d = nullptr) {
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * kDsaWG, kDsaWG), [=](sycl::nd_item<1> it) {
     const int i = static_cast<int>(it.get_local_linear_id());
     const int r = static_cast<int>(it.get_group_linear_id());
+    const size_t bo = base_off_d ? static_cast<size_t>(*base_off_d) : size_t(0);
     const size_t src_off = static_cast<size_t>(r) * N;
-    const size_t dst_off = (pos_d ? static_cast<size_t>(*pos_d + r) : static_cast<size_t>(r)) * N;
+    const size_t dst_off = (bo + (pos_d ? static_cast<size_t>(*pos_d + r) : static_cast<size_t>(r))) * N;
     const auto group = it.get_group();
     float s = 0.f;
     for (int j = i; j < N; j += kDsaWG)
@@ -2882,7 +2876,7 @@ void k_packed_kv_append_d(sycl::queue &q, TpPackedKV out, const float *key, cons
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                      namespace math = sycl::ext::intel::math;
                      const int row = static_cast<int>(it.get_group_linear_id());
-                     const size_t p = out.base_off + size_t((pos_d ? *pos_d : pos_imm) + row);
+                     const size_t p = out.resolved_base() + size_t((pos_d ? *pos_d : pos_imm) + row);
                      const int i = static_cast<int>(it.get_local_linear_id());
                      const int j = row * kv_stride + 2 * i;
                      const float a = key[j], b = key[j + 1], c = value[j], d = value[j + 1];
@@ -2916,7 +2910,7 @@ void k_half_kv_append_d(sycl::queue &q, TpHalfKV out, const float *key, const fl
     const size_t i = idx[0];
     const size_t r = i / kDsaDim, c = i % kDsaDim;
     const int p0 = pos_d ? *pos_d : pos_imm;
-    const size_t dst = (out.base_off + size_t(p0)) * kDsaDim + i;
+    const size_t dst = (out.resolved_base() + size_t(p0)) * kDsaDim + i;
     const size_t src = r * static_cast<size_t>(kv_stride) + c;
     out.keys[dst] = sycl::half(key[src]);
     out.values[dst] = sycl::half(value[src]);
@@ -2925,7 +2919,7 @@ void k_half_kv_append_d(sycl::queue &q, TpHalfKV out, const float *key, const fl
 
 void k_index_scores_d(sycl::queue &q, const float *query, const sycl::half *keys, const float *weights,
                       uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows, int stride,
-                      const uint32_t *tree_mask_d = nullptr, int row_off = 0) {
+                      const uint32_t *tree_mask_d = nullptr, int row_off = 0, const uint64_t *base_off_d = nullptr) {
   constexpr int rpg = kDsaWG / kDsaSG;
   const int max_tok = pos_d ? bucket_max : (pos_imm + row_off + rows);
   const size_t groups = static_cast<size_t>((max_tok + rpg - 1) / rpg);
@@ -2946,11 +2940,12 @@ void k_index_scores_d(sycl::queue &q, const float *query, const sycl::half *keys
                        ranks[size_t(r) * stride + token] = 0u;
                      return;
                    }
+                   const size_t ktok = (base_off_d ? static_cast<size_t>(*base_off_d) : size_t(0)) + size_t(token);
                    float score = 0.f;
                    for (int ih = 0; ih < kIdxHeads; ++ih) {
                      float dot = 0.f;
                      for (int j = lane; j < kIdxDim; j += kDsaSG)
-                       dot += query[(r * kIdxHeads + ih) * kIdxDim + j] * float(keys[size_t(token) * kIdxDim + j]);
+                       dot += query[(r * kIdxHeads + ih) * kIdxDim + j] * float(keys[ktok * kIdxDim + j]);
                      const float sum = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
                      score += sycl::fmax(0.f, sum) * weights[r * kIdxHeads + ih];
                    }
@@ -3015,6 +3010,7 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
                      const auto group = it.get_group();
                      const auto sg = it.get_sub_group();
                      const int lane = static_cast<int>(sg.get_local_linear_id());
+                     const Cache loc_cache = cache.slice(cache.resolved_base());
                      const uint32_t tmask = (!selected && tree_mask_d) ? tree_mask_d[tr] : 0xffffffffu;
                      for (int r = static_cast<int>(sg.get_group_linear_id()); r < n; r += kDsaWG / kDsaSG) {
                        const int p = selected ? selected[size_t(row) * (kDsaTop + 1) + start + r] : (start + r);
@@ -3029,7 +3025,7 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
                        }
                        float dot[Heads]{};
                        for (int j = lane; j < kDsaDim; j += kDsaSG) {
-                         const float key = cache.key(p, j);
+                         const float key = loc_cache.key(p, j);
 #pragma unroll
                          for (int hh = 0; hh < Heads; ++hh)
                            dot[hh] += query[size_t(head + hh) * kDsaDim + j] * key;
@@ -3056,7 +3052,7 @@ void k_attend_heads_bf16_d(sycl::queue &q, const float *query, Cache cache, cons
                      }
                      sycl::group_barrier(group);
                      for (int r = 0; r < n; ++r) {
-                       const float val = cache.value(positions[r], i);
+                       const float val = loc_cache.value(positions[r], i);
 #pragma unroll
                        for (int hh = 0; hh < Heads; ++hh)
                          y[hh] += scores[hh * kDsaSeg + r] * val;
@@ -3350,8 +3346,6 @@ void k_ep_bin_local(sycl::queue &q, const int *ids, int *bins, int rows, int e0,
   });
 }
 
-// Ultra-fast small-M (rows = 2..8, routes <= 80) local expert binner for speculative verify.
-// Each token's top-10 routes are distinct experts -> count[le] <= rows <= 8, so every active local
 // Fused top-10 MoE router + local small-M overflow-splitting expert binner in ONE 256-thread WG
 // (rows 1..32, ne <= 512, bin capacity = 8). Experts with count > 8 split into ceil(count/8) bins
 // (up to 4 bins at rows=32), preserving 128-GRF MaxR=8 zero-spill execution in k_ep_verify_small_mxfp4.
@@ -5521,6 +5515,7 @@ struct CardState {
   kernels::PairWire wire{};
 
   int32_t *pos_d = nullptr;
+  arch::nemochonk::TpMultiStepDesc *multi_desc_d = nullptr; // [1] device-resident slot/slab-agnostic multi-slot desc
   int32_t *tree_parent_d = nullptr; // [16] parent row per verify node (-1 for root)
   uint32_t *tree_mask_d = nullptr;  // [16] ancestor bitmask per verify node
   bf16 *emb_d = nullptr;
@@ -6158,10 +6153,12 @@ class TpModel final : public TpStepModel {
     std::vector<StepExec> exec_l0;
     std::vector<StepExec> exec;
     uint32_t par_delta = 0;
+    uint64_t used = 0; // monotonic replay tick for LRU eviction
   };
   using GraphKey = std::tuple<int, int, int, int, uint32_t>;
-  // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, per_seg_buckets_sig, (graft_on<<2)|(need_tape<<1)|(parity&1))
-  using MultiGraphKey = std::tuple<arch::nemochonk::SlotRowsSig, uint16_t, uint64_t, uint8_t>;
+  // Slot-ID-agnostic & Option-2B-slab-agnostic multi-slot SYCL graph key (step() n_seqs>=2 + verify()):
+  //   (seg_rows_profile, per_seg_buckets_sig, flags = (graft_on<<2)|(need_tape<<1)|(parity&1))
+  using MultiGraphKey = std::tuple<arch::nemochonk::SegRowsProfile, uint64_t, uint8_t>;
 
   struct Snapshot {
     bool live = false;
@@ -6189,7 +6186,7 @@ class TpModel final : public TpStepModel {
   int batch_ = 512;
   int chunk_ = 4096;
   int vpc_ = 0;
-  int max_head_rows_ = 16;
+  int max_head_rows_ = arch::nemochonk::kMaxMultiVerifyRows;
   arch::nemochonk::KvMode kv_mode_ = arch::nemochonk::KvMode::int8_v4;
   bool is_pack_ = false;
   bool graphs_on_ = false;
@@ -6287,6 +6284,7 @@ class TpModel final : public TpStepModel {
   engram_graft::GraftLayer *engram_graft_ = nullptr;
   uint16_t *emb_host_pinned_ = nullptr; // Fabric host-pinned [batch_][kDim]
   int32_t *pos_host_pinned_ = nullptr;  // Fabric host-pinned [4]
+  arch::nemochonk::TpMultiStepDesc *multi_desc_host_pinned_ = nullptr; // Fabric host-pinned [1] (512 B)
   std::deque<CardState> cs_;
   std::unique_ptr<arch::HeadCands> cands_;
   std::unique_ptr<sycl::queue> vision_q_;
@@ -6339,7 +6337,24 @@ class TpModel final : public TpStepModel {
   uint32_t parity_ = 0;
   std::map<GraphKey, GraphEntry> graphs_;
   std::map<MultiGraphKey, GraphEntry> multi_graphs_;
+  std::vector<sycl::event> multi_stage_evs_;
   bool multi_graphs_on_ = true;
+  bool multi_step_graphs_on_ = true;
+  bool graph_drain_replay_ = true;
+  uint64_t multi_graph_tick_ = 0;
+  int multi_graph_cap_ = 32;
+
+  int dflash_row_cap() const {
+    return (num_slots_ > 1 && multi_draft_cap_ > 0)
+               ? std::max(arch::nemochonk::kMaxSingleVerifyRows, multi_draft_cap_)
+               : arch::nemochonk::kMaxSingleVerifyRows;
+  }
+
+  void wait_multi_stage_evs() {
+    for (auto &ev : multi_stage_evs_)
+      ev.wait();
+    multi_stage_evs_.clear();
+  }
   std::vector<Snapshot> snaps_;
 
   // Tier-2 RAM / NVMe spill state
@@ -6381,6 +6396,7 @@ class TpModel final : public TpStepModel {
 
   void stage_tokens_host(const int32_t *tokens, int rows) {
     ensure(rows >= 0 && rows <= batch_, "stage_tokens_host rows exceed batch_");
+    wait_multi_stage_evs();
     for (int i = 0; i < rows; ++i) {
       const int32_t tok = tokens[i];
       if (tok >= kVocab && vision_store_) {
@@ -6540,26 +6556,14 @@ class TpModel final : public TpStepModel {
   }
 
   void invalidate_graphs_for_slots(uint32_t slot_mask) {
-    if (slot_mask == 0) return;
-    if (graphs_.empty() && multi_graphs_.empty()) return;
+    if (slot_mask == 0 || graphs_.empty()) return;
+    // multi_graphs_ reads slot_base_tok[sg] live from S.multi_desc_d on every replay -> 100% Option 2B slab-compaction-immune!
     bool any_match = false;
     for (const auto &kv : graphs_) {
       const int s = std::get<0>(kv.first);
       if (s >= 0 && s < 32 && ((slot_mask >> s) & 1u)) {
         any_match = true;
         break;
-      }
-    }
-    if (!any_match) {
-      for (const auto &kv : multi_graphs_) {
-        const auto &sig = std::get<0>(kv.first);
-        for (int s = 0; s < num_slots_; ++s) {
-          if (((slot_mask >> s) & 1u) && arch::nemochonk::slot_rows_sig_uses_slot(sig, s)) {
-            any_match = true;
-            break;
-          }
-        }
-        if (any_match) break;
       }
     }
     if (!any_match) return;
@@ -6569,20 +6573,6 @@ class TpModel final : public TpStepModel {
       const int s = std::get<0>(it->first);
       if (s >= 0 && s < 32 && ((slot_mask >> s) & 1u))
         it = graphs_.erase(it);
-      else
-        ++it;
-    }
-    for (auto it = multi_graphs_.begin(); it != multi_graphs_.end();) {
-      const auto &sig = std::get<0>(it->first);
-      bool hit = false;
-      for (int s = 0; s < num_slots_; ++s) {
-        if (((slot_mask >> s) & 1u) && arch::nemochonk::slot_rows_sig_uses_slot(sig, s)) {
-          hit = true;
-          break;
-        }
-      }
-      if (hit)
-        it = multi_graphs_.erase(it);
       else
         ++it;
     }
@@ -7003,7 +6993,7 @@ class TpModel final : public TpStepModel {
     if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_out += t1 - pt0; }
   }
 
-  // Multi-slot batched DSA branch (supports both SYCL graph capture via S.pos_d[sg] and eager fallback)
+  // Multi-slot batched DSA branch (100% slot-ID-agnostic & Option-2B-slab-agnostic via S.multi_desc_d)
   void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool graph_mode,
                                uint64_t seg_buckets_sig, uint16_t sparse_mask) {
     auto &q = *S.q;
@@ -7016,7 +7006,10 @@ class TpModel final : public TpStepModel {
     if (kv_mode_ == arch::nemochonk::KvMode::int4)
       k_wht64_vecs(q, S.dsa_q, rows * lh);
 
-    bool any_sparse = graph_mode ? (sparse_mask != 0) : false;
+    bool any_sparse = graph_mode ? (seg_buckets_sig != 0u) : false;
+    int max_sr = 0;
+    for (int sg = 0; sg < smap.n_segs; ++sg)
+      max_sr = std::max(max_sr, smap.seg_rows[sg]);
     if (!graph_mode) {
       for (int r = 0; r < rows; ++r)
         if (smap.pos[r] >= kDsaTop) any_sparse = true;
@@ -7045,110 +7038,85 @@ class TpModel final : public TpStepModel {
                      });
     }
 
-    // Fast path (default ON for KvMode::int4): Batched Multi-Slot 128-GRF ESIMD/XMX DSA
-    // (1 launch KV append + 1 launch FP8 key norm + 1 launch XMX indexer w/ per-slot idx_bucket & block_max
-    //  + 1 launch block-max top-2048 select + 1-2 launches s8x8-DPAS INT4 attend across all segments!).
+    // Fast path (default ON for KvMode::int4): Batched Multi-Slot 128-GRF ESIMD/XMX DSA (up to 32 rows, <=16/seg).
+    // 100% slot-ID-agnostic & slab-compaction-immune: reads slot_base_tok, pos, row_seg, row_off, row_sparse_mask
+    // live from S.multi_desc_d on every replay!
     static const bool use_multi_dsa_esimd = env_flag("XEN_NEMO_MULTI_DSA_ESIMD", true);
     static const bool use_dsa_dec_bf16 = env_flag("XEN_NEMO_DSA_DEC_BF16", false);
     static const int dsa_dec_nsplit_env = env_int("XEN_NEMO_DSA_DEC_NSPLIT", 0, 0, kDsaTop / kDsaSeg);
     if (use_multi_dsa_esimd && kv_mode_ == arch::nemochonk::KvMode::int4 && rows <= dsa_tile_ &&
-        rows <= arch::nemochonk::kMaxMultiVerifyRows && smap.n_segs <= arch::nemochonk::kMaxSlots) {
-      TpDsaAppendMeta app_meta{};
-      kernels::nemo_dsa::MultiIdxMeta idx_meta{};
-      kernels::nemo_dsa::MultiSelMeta sel_meta{};
-      kernels::nemo_dsa::MultiAttendMeta att_meta{};
-      idx_meta.n_segs = smap.n_segs;
-      uint32_t row_sparse_mask = 0u;
+        rows <= arch::nemochonk::kMaxMultiVerifyRows && smap.n_segs <= arch::nemochonk::kMaxSlots && max_sr <= 16) {
+      kernels::nemo_dsa::MultiIdxGrid idx_grid{};
+      idx_grid.n_segs = smap.n_segs;
       int kb_accum = 0;
       int max_dense_end = 0;
       for (int sg = 0; sg < smap.n_segs; ++sg) {
-        const int sl = smap.seg_slot[sg];
         const int r0 = smap.seg_row0[sg];
         const int sr = smap.seg_rows[sg];
         const int p0 = smap.pos[r0];
-        const size_t base_off = slot_base_tok(sl);
-        app_meta.base_off[sg] = base_off;
-        app_meta.seg_p0[sg] = p0;
-        idx_meta.base_off[sg] = base_off;
-        idx_meta.seg_p0[sg] = p0;
-        idx_meta.seg_row0[sg] = static_cast<uint8_t>(r0);
-        idx_meta.seg_rows[sg] = static_cast<uint8_t>(sr);
-        sel_meta.seg_p0[sg] = p0;
-        att_meta.base_off[sg] = base_off;
-        att_meta.seg_p0[sg] = p0;
-        bool seg_any_sparse = false;
-        for (int j = 0; j < sr; ++j) {
-          const int r = r0 + j;
-          app_meta.row_seg[r] = static_cast<uint8_t>(sg);
-          app_meta.row_off[r] = static_cast<uint8_t>(j);
-          sel_meta.row_seg[r] = static_cast<uint8_t>(sg);
-          sel_meta.row_off[r] = static_cast<uint8_t>(j);
-          att_meta.row_seg[r] = static_cast<uint8_t>(sg);
-          att_meta.row_off[r] = static_cast<uint8_t>(j);
-          const bool r_sparse = graph_mode ? (((sparse_mask >> sg) & 1u) != 0u) : ((p0 + j) >= kDsaTop);
-          if (r_sparse) {
-            row_sparse_mask |= (1u << r);
-            seg_any_sparse = true;
-          } else if (!graph_mode) {
-            max_dense_end = std::max(max_dense_end, p0 + j + 1);
-          }
-        }
+        idx_grid.seg_row0[sg] = static_cast<uint8_t>(r0);
+        idx_grid.seg_rows[sg] = static_cast<uint8_t>(sr);
+        const int seg_bucket = arch::nemochonk::unpack_seg_bucket(seg_buckets_sig, sg, ctx_);
+        const bool seg_any_sparse = graph_mode ? (seg_bucket > 0) : ((p0 + sr - 1) >= kDsaTop);
         if (seg_any_sparse) {
-          const int max_tok_grid =
-              graph_mode ? arch::nemochonk::unpack_seg_bucket(seg_buckets_sig, sg, ctx_) : (p0 + sr);
+          const int max_tok_grid = graph_mode ? seg_bucket : (p0 + sr);
           kb_accum += (max_tok_grid + 255) / 256;
+        } else if (!graph_mode) {
+          max_dense_end = std::max(max_dense_end, p0 + sr);
         }
-        idx_meta.seg_kb_end[sg] = kb_accum;
+        idx_grid.seg_kb_end[sg] = kb_accum;
       }
-      idx_meta.row_sparse_mask = row_sparse_mask;
-      sel_meta.row_sparse_mask = row_sparse_mask;
-      att_meta.row_sparse_mask = row_sparse_mask;
 
-      const int32_t *pos_ptr = graph_mode ? S.pos_d : nullptr;
-      k_int4_kv_append_multi(q, b.int4_kv, S.dsa_kv, S.dsa_kv + kDsaDim, pos_ptr, app_meta, rows, 2 * kDsaDim);
-      k_layer_norm_fp8_multi(q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, pos_ptr, app_meta, rows);
+      k_int4_kv_append_multi(q, b.int4_kv, S.dsa_kv, S.dsa_kv + kDsaDim, S.multi_desc_d, rows, 2 * kDsaDim);
+      k_layer_norm_fp8_multi(q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, S.multi_desc_d, rows);
 
-      if (row_sparse_mask != 0u) {
+      if (any_sparse) {
         const int bm_stride = (ctx_ + 15) / 16;
-        kernels::nemo_dsa::index_scores_fp8_multi_128(q, S.dsa_idx_q, b.index_keys_fp8, S.dsa_hw, S.dsa_ranks, S.dsa_bm,
-                                                      pos_ptr, idx_meta, ctx_, bm_stride);
-        kernels::nemo_dsa::select_tokens_bm_multi_128(q, S.dsa_ranks, S.dsa_bm, S.dsa_sel, pos_ptr, sel_meta, rows,
-                                                      ctx_, bm_stride);
+        kernels::nemo_dsa::index_scores_fp8_multi_128(
+            q, S.dsa_idx_q, b.index_keys_fp8, S.dsa_hw, S.dsa_ranks, S.dsa_bm, S.multi_desc_d->slot_base_tok,
+            S.multi_desc_d->pos, &S.multi_desc_d->row_sparse_mask, idx_grid, ctx_, bm_stride);
+        kernels::nemo_dsa::select_tokens_bm_multi_128(
+            q, S.dsa_ranks, S.dsa_bm, S.dsa_sel, S.multi_desc_d->pos, S.multi_desc_d->row_seg,
+            S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, rows, ctx_, bm_stride);
       }
 
       const kernels::nemo_dsa::KvView kv_view{
           b.int4_kv.keys, b.int4_kv.values, b.int4_kv.ks, b.int4_kv.vs, 0, kernels::nemo_dsa::KvKind::int4};
-      const bool all_single_seg = !graph_mode && (row_sparse_mask == 0u) && (max_dense_end <= kDsaSeg);
-      const int ns = arch::nemochonk::multi_dsa_nsplit(rows, row_sparse_mask != 0u, all_single_seg, dsa_dec_nsplit_env,
+      const bool all_single_seg = !graph_mode && !any_sparse && (max_dense_end <= kDsaSeg);
+      const int ns = arch::nemochonk::multi_dsa_nsplit(rows, any_sparse, all_single_seg, dsa_dec_nsplit_env,
                                                        kDsaTop / kDsaSeg);
       if (use_dsa_dec_bf16)
-        kernels::nemo_dsa::attend_i4_bf16_multi_128(q, S.dsa_q, kv_view, S.dsa_sel, pos_ptr, att_meta, lh, rows, ns,
-                                                    S.dsa_partials, S.dsa_res_bf16);
+        kernels::nemo_dsa::attend_i4_bf16_multi_128(
+            q, S.dsa_q, kv_view, S.dsa_sel, S.multi_desc_d->slot_base_tok, S.multi_desc_d->pos,
+            S.multi_desc_d->row_seg, S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, lh, rows, ns,
+            S.dsa_partials, S.dsa_res_bf16);
       else
-        kernels::nemo_dsa::attend_i4_s8_multi_128(q, S.dsa_q, kv_view, S.dsa_sel, pos_ptr, att_meta, lh, rows, ns,
-                                                  S.dsa_partials, S.dsa_res_bf16);
+        kernels::nemo_dsa::attend_i4_s8_multi_128(
+            q, S.dsa_q, kv_view, S.dsa_sel, S.multi_desc_d->slot_base_tok, S.multi_desc_d->pos,
+            S.multi_desc_d->row_seg, S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, lh, rows, ns,
+            S.dsa_partials, S.dsa_res_bf16);
       run_mat_bf16(S, b.attn_output, S.dsa_res_bf16, S.part, rows, false);
       return;
     }
 
-    auto dispatch_attend_seg = [&](size_t base_off, const float *qptr, const int32_t *sel, const int32_t *pos_ptr,
-                                   int pos_val, int segs, int n_rows, bf16 *res_ptr) {
+    auto dispatch_attend_seg = [&](size_t base_off, const uint64_t *base_off_d, const float *qptr, const int32_t *sel,
+                                   const int32_t *pos_ptr, int pos_val, int segs, int n_rows, bf16 *res_ptr) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-        auto kv = b.int4_kv.slice(base_off);
+        auto kv = base_off_d ? b.int4_kv.slice_dev(base_off_d) : b.int4_kv.slice(base_off);
         if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         else if (C_ == 2) {
           if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
           else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
       } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
-        auto kv = b.packed_kv.slice(base_off);
+        auto kv = base_off_d ? b.packed_kv.slice_dev(base_off_d) : b.packed_kv.slice(base_off);
         if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         else if (C_ == 2) {
           if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
           else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
       } else {
-        auto kv = b.half_kv.slice(base_off);
+        auto kv = base_off_d ? b.half_kv.slice_dev(base_off_d) : b.half_kv.slice(base_off);
         if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
@@ -7161,43 +7129,49 @@ class TpModel final : public TpStepModel {
       const int sr = smap.seg_rows[sg];
       const int p0 = smap.pos[r0];
       const size_t base_off = slot_base_tok(sl);
-      const int32_t *pd = graph_mode ? (S.pos_d + sg) : nullptr;
+      const uint64_t *bo_d = graph_mode ? (&S.multi_desc_d->slot_base_tok[sg]) : nullptr;
+      const int32_t *pd = graph_mode ? (&S.multi_desc_d->pos[sg]) : nullptr;
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-        k_int4_kv_append_d(q, b.int4_kv.slice(base_off), S.dsa_kv + size_t(r0) * 2 * kDsaDim,
-                           S.dsa_kv + size_t(r0) * 2 * kDsaDim + kDsaDim, pd, p0, sr, 2 * kDsaDim);
+        k_int4_kv_append_d(q, bo_d ? b.int4_kv.slice_dev(bo_d) : b.int4_kv.slice(base_off),
+                           S.dsa_kv + size_t(r0) * 2 * kDsaDim, S.dsa_kv + size_t(r0) * 2 * kDsaDim + kDsaDim, pd,
+                           p0, sr, 2 * kDsaDim);
         k_layer_norm_fp8_d(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8,
-                           pd, base_off + (graph_mode ? 0 : size_t(p0)), sr);
+                           pd, graph_mode ? 0 : (base_off + size_t(p0)), sr, bo_d);
       } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
-        k_packed_kv_append_d(q, b.packed_kv.slice(base_off), S.dsa_kv + size_t(r0) * 2 * kDsaDim,
-                             S.dsa_kv + size_t(r0) * 2 * kDsaDim + kDsaDim, pd, p0, sr, 2 * kDsaDim);
+        k_packed_kv_append_d(q, bo_d ? b.packed_kv.slice_dev(bo_d) : b.packed_kv.slice(base_off),
+                             S.dsa_kv + size_t(r0) * 2 * kDsaDim, S.dsa_kv + size_t(r0) * 2 * kDsaDim + kDsaDim, pd,
+                             p0, sr, 2 * kDsaDim);
         k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
-                                b.index_keys + (base_off + (graph_mode ? 0 : size_t(p0))) * kIdxDim, pd, sr);
+                                graph_mode ? b.index_keys : (b.index_keys + (base_off + size_t(p0)) * kIdxDim), pd, sr,
+                                bo_d);
       } else {
-        k_half_kv_append_d(q, b.half_kv.slice(base_off), S.dsa_kv + size_t(r0) * 2 * kDsaDim,
-                           S.dsa_kv + size_t(r0) * 2 * kDsaDim + kDsaDim, pd, p0, sr, 2 * kDsaDim);
+        k_half_kv_append_d(q, bo_d ? b.half_kv.slice_dev(bo_d) : b.half_kv.slice(base_off),
+                           S.dsa_kv + size_t(r0) * 2 * kDsaDim, S.dsa_kv + size_t(r0) * 2 * kDsaDim + kDsaDim, pd,
+                           p0, sr, 2 * kDsaDim);
         k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
-                                b.index_keys + (base_off + (graph_mode ? 0 : size_t(p0))) * kIdxDim, pd, sr);
+                                graph_mode ? b.index_keys : (b.index_keys + (base_off + size_t(p0)) * kIdxDim), pd, sr,
+                                bo_d);
       }
 
       if (graph_mode) {
-        const bool seg_sparse = ((sparse_mask >> sg) & 1u) != 0;
         const int seg_bucket = arch::nemochonk::unpack_seg_bucket(seg_buckets_sig, sg, ctx_);
+        const bool seg_sparse = (seg_bucket > 0) || (((sparse_mask >> sg) & 1u) != 0);
         const float *qptr = S.dsa_q + size_t(r0) * lh * kDsaDim;
         bf16 *res_ptr = S.dsa_res_bf16 + size_t(r0) * lh * kDsaDim;
         if (seg_sparse) {
           if (kv_mode_ == arch::nemochonk::KvMode::int4) {
-            k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim,
-                                 b.index_keys_fp8 + base_off * kIdxDim, S.dsa_hw + size_t(r0) * kIdxHeads,
-                                 S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_);
+            k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim, b.index_keys_fp8,
+                                 S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_, nullptr,
+                                 0, bo_d);
           } else {
-            k_index_scores_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim,
-                             b.index_keys + base_off * kIdxDim, S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks,
-                             pd, 0, seg_bucket, sr, ctx_);
+            k_index_scores_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim, b.index_keys,
+                             S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_, nullptr, 0,
+                             bo_d);
           }
           k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, pd, 0, sr, ctx_);
-          dispatch_attend_seg(base_off, qptr, S.dsa_sel, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
+          dispatch_attend_seg(0, bo_d, qptr, S.dsa_sel, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
         } else {
-          dispatch_attend_seg(base_off, qptr, nullptr, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
+          dispatch_attend_seg(0, bo_d, qptr, nullptr, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
         }
       } else {
         for (int j = 0; j < sr;) {
@@ -7221,7 +7195,7 @@ class TpModel final : public TpStepModel {
           const int segs = sparse ? (kDsaTop / kDsaSeg) : (start / kDsaSeg + 1);
           const float *qptr = S.dsa_q + size_t(row_base) * lh * kDsaDim;
           bf16 *res_ptr = S.dsa_res_bf16 + size_t(row_base) * lh * kDsaDim;
-          dispatch_attend_seg(base_off, qptr, sparse ? S.dsa_sel : nullptr, nullptr, start, segs, n, res_ptr);
+          dispatch_attend_seg(base_off, nullptr, qptr, sparse ? S.dsa_sel : nullptr, nullptr, start, segs, n, res_ptr);
           j += n;
         }
       }
@@ -7304,25 +7278,28 @@ class TpModel final : public TpStepModel {
         if (C_ == 1)
           k_gdp_verify_tape_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
                                       b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
-                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs);
         else if (C_ == 2)
           k_gdp_verify_tape_multi<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
                                       b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
-                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs);
         else
           k_gdp_verify_tape_multi<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
                                      b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
-                                     S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+                                     S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs);
       } else {
         if (C_ == 1)
           k_gdp_step_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
-                               b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+                               b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16,
+                               S.multi_desc_d, rows, smap.n_segs);
         else if (C_ == 2)
           k_gdp_step_multi<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
-                               b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+                               b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16,
+                               S.multi_desc_d, rows, smap.n_segs);
         else
           k_gdp_step_multi<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
-                              b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16, smap);
+                              b.gdp_state, S.gdp_cout, S.gdp_decay, S.gdp_beta, S.gdp_res, S.gdp_res_bf16,
+                              S.multi_desc_d, rows, smap.n_segs);
       }
       run_mat_bf16(S, b.attn_output, S.gdp_res_bf16, S.part, rows, false);
     } else {
@@ -7650,9 +7627,14 @@ class TpModel final : public TpStepModel {
                            int layer_lo = 0, int layer_hi = 40, uint64_t seg_buckets_sig = 0) {
     in_graph_ = graph_mode;
     if (graph_mode && layer_lo == 0) {
-      for (int c = 0; c < C_; ++c)
-        k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
-                     cs_[static_cast<size_t>(c)].streams, rows);
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        if (smap) {
+          S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(rows) * kDim * sizeof(uint16_t));
+          S.q->memcpy(S.multi_desc_d, multi_desc_host_pinned_, sizeof(arch::nemochonk::TpMultiStepDesc));
+        }
+        k_unpack_emb(*S.q, S.emb_d, S.streams, rows);
+      }
     }
     bool head_pre_read = false;
     const bool capture_mtp_h = has_mtp_ && (depth_ > 0) && (rows <= batch_);
@@ -7868,6 +7850,7 @@ class TpModel final : public TpStepModel {
   // ---------- Native 3-Step MTP Drafter (EP-sharded across all C cards!) ----------
   void mtp_project_all(int h_arg, int h_mode, const int32_t *tokens, int rows, bool prefill) {
     // h_mode: 0 = mtp_work_prev(S) + size_t(h_arg)*kDim, 1 = mtp_slot_hist(S, h_arg), 2 = S.mtp_rec
+    wait_multi_stage_evs();
     stage_tokens_host(tokens, rows);
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -8348,7 +8331,7 @@ class TpModel final : public TpStepModel {
       load_mtp_gguf_exp(false, rptr("ffn_down_exps.weight"));
     }
     has_mtp_ = true;
-    ensure_verify_tapes((num_slots_ > 1 && multi_draft_cap_ > 0) ? arch::nemochonk::kMaxMultiVerifyRows : 4);
+    ensure_verify_tapes((num_slots_ > 1 && multi_draft_cap_ > 0) ? std::max(4, multi_draft_cap_) : 4);
   }
 
   // ---------- Pack loader (nemochonk-{mxfp4,iq}-v1: trunk.safetensors + 28x experts-{mxfp4,iq}-L*.safetensors) ----------
@@ -9125,7 +9108,8 @@ public:
     model_dir_ = cfg.dir;
     vpc_ = kVocab / C_;
     chunk_ = cfg.chunk > 0 ? cfg.chunk : env_int("XEN_NEMO_CHUNK", 4096, 128, 16384);
-    max_head_rows_ = std::max({num_slots_, 16});
+    max_head_rows_ = (num_slots_ > 1) ? std::max({num_slots_, arch::nemochonk::kMaxMultiVerifyRows})
+                                      : arch::nemochonk::kMaxSingleVerifyRows;
 
     const bool use_int8 = env_flag("XEN_NEMO_INT8", true);
     const bool use_int8_full = env_flag("XEN_NEMO_INT8_FULL", true);
@@ -9210,6 +9194,7 @@ public:
       }
 
       S.pos_d = S.alloc<int32_t>(arch::nemochonk::kMaxSlots);
+      S.multi_desc_d = S.alloc<arch::nemochonk::TpMultiStepDesc>(1);
       S.tree_parent_d = S.alloc<int32_t>(kMaxTreeVerifyRows);
       S.tree_mask_d = S.alloc<uint32_t>(kMaxTreeVerifyRows);
       build_tree_masks(nullptr, kMaxTreeVerifyRows, tree_parent_h_.data(), tree_mask_h_.data(), tree_depth_h_.data());
@@ -9517,6 +9502,9 @@ public:
     ensure(emb_table_ != nullptr, "missing token_embd.weight");
     pos_host_pinned_ = static_cast<int32_t *>(fab_->alloc_host(4 * sizeof(int32_t)));
     ensure(pos_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
+    multi_desc_host_pinned_ =
+        static_cast<arch::nemochonk::TpMultiStepDesc *>(fab_->alloc_host(sizeof(arch::nemochonk::TpMultiStepDesc)));
+    ensure(multi_desc_host_pinned_ != nullptr, "pinned multi_desc host staging alloc_host failed");
 
     cap_tap_of_.fill(-1);
     for (int j = 0; j < 5; ++j)
@@ -9532,10 +9520,13 @@ public:
                     arch::nemochonk::kMaxMultiVerifyRows);
       }
       multi_graphs_on_ = graphs_on_ && (env_int("XEN_NEMO_MULTI_GRAPHS", 1, 0, 1) != 0);
+      multi_step_graphs_on_ = multi_graphs_on_ && env_flag("XEN_NEMO_MULTI_STEP_GRAPHS", true);
+      graph_drain_replay_ = env_flag("XEN_NEMO_GRAPH_DRAIN_REPLAY", true);
+      multi_graph_cap_ = env_int("XEN_NEMO_MULTI_GRAPH_CAP", 32, 4, 128);
     }
 
     if (!cfg.dflash_dir.empty()) {
-      ensure_verify_tapes(16);
+      ensure_verify_tapes(dflash_row_cap());
       // Host-pinned [kVocab][kDim] BF16 embedding table owned by Fabric::ctx_ (freed in ~Fabric(), 0 GiB VRAM!)
       emb_pinned_ = static_cast<bf16 *>(fab_->alloc_host(size_t(kVocab) * kDim * sizeof(bf16)));
       std::memcpy(emb_pinned_, emb_table_, size_t(kVocab) * kDim * sizeof(bf16));
@@ -9548,7 +9539,7 @@ public:
       dop.threads = env_int("XEN_NEMO_LOAD_THREADS", 12, 1, 40);
       dop.vocab = 0; // share full 262,144 target lm_head (0 GiB duplicate VRAM)
       dop.slots = num_slots_;
-      dop.rows = 16;
+      dop.rows = dflash_row_cap();
       dop.prefill_rows = batch_; // the ceiling: fit_batch runs once the drafter is on the cards
       dop.ctx_defer = cfg.dflash_defer;
       const bool has_iq_experts =
@@ -9675,7 +9666,7 @@ public:
       set_depth(cfg.mtp_depth > 0 ? cfg.mtp_depth : 3);
     } else {
       if (copy_lookup_)
-        ensure_verify_tapes(4);
+        ensure_verify_tapes((num_slots_ > 1 && multi_draft_cap_ > 0) ? std::max(4, multi_draft_cap_) : 4);
       fit_batch();
     }
 
@@ -9732,6 +9723,7 @@ public:
         std::fprintf(stderr, "  [%d] %-28s %.3f ms/pass (%.1f%%)\n", i, nm[i], ms[i] / np, tot > 0 ? 100.0 * ms[i] / tot : 0.0);
     }
     if (vision_q_) { vision_q_->wait(); vision_q_.reset(); }
+    wait_multi_stage_evs();
     graphs_.clear();
     multi_graphs_.clear();
     dflash_.reset();
@@ -9769,6 +9761,7 @@ public:
     if (fab_) {
       if (emb_host_pinned_) { fab_->release(emb_host_pinned_); emb_host_pinned_ = nullptr; }
       if (pos_host_pinned_) { fab_->release(pos_host_pinned_); pos_host_pinned_ = nullptr; }
+      if (multi_desc_host_pinned_) { fab_->release(multi_desc_host_pinned_); multi_desc_host_pinned_ = nullptr; }
     }
   }
 
@@ -10058,7 +10051,208 @@ public:
     logits(1, row);
   }
 
-  // ---------- Decode step (untouched SYCL graph fast path for slots==1, batched TpSlotMap for multi-slot!) ----------
+  // Unified slot-ID-agnostic & Option-2B-slab-agnostic multi-slot execution (graph-captured or eager).
+  // Shared by BOTH step() (n_seqs >= 2, need_tape=false, allow_graph=multi_step_graphs_on_)
+  // AND verify() (n_seqs >= 2, need_tape=(total_rows > n_seqs), allow_graph=true).
+  void run_multi_graphed_or_eager(const TpSlotMap &smap, const int32_t *tokens, bool need_tape, bool allow_graph) {
+    const int n_seqs = smap.n_segs;
+    const int total_rows = smap.count;
+    bool boundary_any = false;
+    uint16_t sparse_mask = 0u;
+    uint32_t row_sparse_mask = 0u;
+    int seg_p0_host[arch::nemochonk::kMaxSlots]{};
+    for (int k = 0; k < n_seqs; ++k) {
+      const int r0 = smap.seg_row0[k];
+      const int sr = smap.seg_rows[k];
+      const int p0 = smap.pos[r0];
+      ensure(p0 >= 0 && sr >= 1 && p0 + sr <= ctx_, "multi-slot seg_p0 out of bounds");
+      seg_p0_host[k] = p0;
+      if (p0 < kDsaTop && p0 + sr > kDsaTop)
+        boundary_any = true;
+      if (p0 >= kDsaTop)
+        sparse_mask |= static_cast<uint16_t>(1u << k);
+      for (int j = 0; j < sr; ++j) {
+        if (p0 + j >= kDsaTop)
+          row_sparse_mask |= (1u << (r0 + j));
+      }
+    }
+    const uint64_t seg_buckets_sig =
+        arch::nemochonk::pack_seg_buckets_sig(seg_p0_host, smap.seg_rows, n_seqs, ctx_);
+    const bool graft_fits =
+        (!engram_graft_ || engram_graft_->alpha() == 0.0f || total_rows <= engram_graft_->max_rows());
+    const bool try_graph = allow_graph && multi_graphs_on_ && !boundary_any && !cap_on_ && graft_fits;
+
+    // Synchronize before mutating host-pinned staging (emb_host_pinned_ & multi_desc_host_pinned_):
+    // - When graph_drain_replay_ is ON (default, oneAPI 2026.2 linear_stream.h guard), drain all card queues so
+    //   prior async rollback/work is finished and Level Zero wait-list length stays strictly 0 on ext_oneapi_graph().
+    // - When !try_graph or !graph_drain_replay_, wait on pending H2D staging events (multi_stage_evs_) so eager,
+    //   boundary_any, cap_on_, XEN_NEMO_MULTI_STEP_GRAPHS=0, and XEN_NEMO_GRAPH_DRAIN_REPLAY=0 are 100% race-free.
+    if (try_graph && graph_drain_replay_) {
+      for (int c = 0; c < C_; ++c)
+        cs_[static_cast<size_t>(c)].q->wait();
+      multi_stage_evs_.clear();
+    } else {
+      wait_multi_stage_evs();
+    }
+
+    // Stage embeddings and live 512 B TpMultiStepDesc in host-pinned RAM.
+    stage_tokens_host(tokens, total_rows);
+    {
+      auto &d = *multi_desc_host_pinned_;
+      std::memset(&d, 0, sizeof(d));
+      d.n_segs = static_cast<uint8_t>(n_seqs);
+      d.count = static_cast<uint8_t>(total_rows);
+      d.sparse_mask = sparse_mask;
+      d.row_sparse_mask = row_sparse_mask;
+      for (int sg = 0; sg < n_seqs; ++sg) {
+        const int sl = smap.seg_slot[sg];
+        const int r0 = smap.seg_row0[sg];
+        const int sr = smap.seg_rows[sg];
+        d.slot_base_tok[sg] = static_cast<uint64_t>(slot_base_tok(sl));
+        d.seg_slot[sg] = static_cast<int32_t>(sl);
+        d.pos[sg] = static_cast<int32_t>(seg_p0_host[sg]);
+        d.idx_bucket[sg] = static_cast<int32_t>(arch::nemochonk::unpack_seg_bucket(seg_buckets_sig, sg, ctx_));
+        d.seg_row0[sg] = static_cast<uint8_t>(r0);
+        d.seg_rows[sg] = static_cast<uint8_t>(sr);
+        for (int j = 0; j < sr; ++j) {
+          const int r = r0 + j;
+          d.row_slot[r] = static_cast<uint8_t>(sl);
+          d.row_seg[r] = static_cast<uint8_t>(sg);
+          d.row_off[r] = static_cast<uint8_t>(j);
+        }
+      }
+    }
+
+    bool replayed = false;
+    if (try_graph) {
+      const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
+      const auto prof = arch::nemochonk::make_seg_rows_profile(smap.seg_rows, n_seqs);
+      const uint8_t flags = arch::nemochonk::make_multi_graph_flags(graft_on, need_tape, parity_);
+      const MultiGraphKey mkey{prof, seg_buckets_sig, flags};
+      auto git = multi_graphs_.find(mkey);
+      if (git == multi_graphs_.end()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        const uint32_t par0 = parity_;
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
+        if (graft_on) {
+          for (int c = 0; c < C_; ++c)
+            gs0.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
+                             cs_[static_cast<size_t>(c)].q->get_device());
+        }
+        for (int c = 0; c < C_; ++c)
+          gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
+                          cs_[static_cast<size_t>(c)].q->get_device());
+        bool ok = false;
+        try {
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              gs0[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/false,
+                                -1, need_tape, &smap, sparse_mask, 0, 1, seg_buckets_sig);
+            for (int c = 0; c < C_; ++c)
+              gs0[static_cast<size_t>(c)].end_recording();
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/true,
+                                -1, need_tape, &smap, sparse_mask, 1, 40, seg_buckets_sig);
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].end_recording();
+          } else {
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
+            run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/true,
+                                -1, need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig);
+            for (int c = 0; c < C_; ++c)
+              gs[static_cast<size_t>(c)].end_recording();
+          }
+          GraphEntry ent;
+          ent.par_delta = parity_ - par0;
+          ent.used = ++multi_graph_tick_;
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              ent.exec_l0.push_back(gs0[static_cast<size_t>(c)].finalize());
+          }
+          for (int c = 0; c < C_; ++c)
+            ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
+          parity_ = par0;
+          if (static_cast<int>(multi_graphs_.size()) >= multi_graph_cap_) {
+            for (int c = 0; c < C_; ++c)
+              cs_[static_cast<size_t>(c)].q->wait_and_throw();
+            auto victim = arch::nemochonk::find_lru_victim(multi_graphs_);
+            if (victim != multi_graphs_.end())
+              multi_graphs_.erase(victim);
+          }
+          git = multi_graphs_.emplace(mkey, std::move(ent)).first;
+          ok = true;
+        } catch (const std::exception &ex) {
+          for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
+          for (auto &g : gs) { try { g.end_recording(); } catch (...) {} }
+          parity_ = par0;
+          multi_graphs_on_ = false;
+          std::fprintf(stderr, "NemoChonk TP%d: multi-slot graph unavailable (%s), running eager\n",
+                       C_, ex.what());
+        }
+        if (ok) {
+          multi_stage_evs_.clear();
+          if (graft_on) {
+            for (int c = 0; c < C_; ++c)
+              multi_stage_evs_.push_back(
+                  cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]));
+            engram_graft_->upload_staged_all(total_rows);
+            if (graph_drain_replay_) {
+              for (int c = 0; c < C_; ++c)
+                cs_[static_cast<size_t>(c)].q->wait();
+              multi_stage_evs_.clear();
+            }
+          }
+          for (int c = 0; c < C_; ++c) {
+            auto ev = cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+            if (!graft_on)
+              multi_stage_evs_.push_back(ev);
+          }
+          parity_ += git->second.par_delta;
+          replayed = true;
+        }
+      } else {
+        git->second.used = ++multi_graph_tick_;
+        multi_stage_evs_.clear();
+        if (graft_on) {
+          for (int c = 0; c < C_; ++c)
+            multi_stage_evs_.push_back(
+                cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]));
+          engram_graft_->upload_staged_all(total_rows);
+          if (graph_drain_replay_) {
+            for (int c = 0; c < C_; ++c)
+              cs_[static_cast<size_t>(c)].q->wait();
+            multi_stage_evs_.clear();
+          }
+        }
+        for (int c = 0; c < C_; ++c) {
+          auto ev = cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
+          if (!graft_on)
+            multi_stage_evs_.push_back(ev);
+        }
+        parity_ += git->second.par_delta;
+        replayed = true;
+      }
+    }
+    if (!replayed) {
+      multi_stage_evs_.clear();
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(total_rows) * kDim * sizeof(uint16_t));
+        // In-order queue: waiting on the second H2D memcpy event guarantees both emb_host_pinned_ & multi_desc_host_pinned_ reads finished.
+        multi_stage_evs_.push_back(
+            S.q->memcpy(S.multi_desc_d, multi_desc_host_pinned_, sizeof(arch::nemochonk::TpMultiStepDesc)));
+        k_unpack_emb(*S.q, S.emb_d, S.streams, total_rows);
+      }
+      run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/false, 0, /*run_head=*/true, -1,
+                          need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig);
+    }
+  }
+
+  // ---------- Decode step (untouched SYCL graph fast path for slots==1, slot-agnostic multi_graphs_ for multi-slot!) ----------
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
     const int n_seqs = static_cast<int>(slots.size());
     ensure(n_seqs >= 1 && n_seqs <= num_slots_ && n_seqs <= arch::nemochonk::kMaxSlots, "invalid decode batch");
@@ -10193,13 +10387,13 @@ public:
 
     // Batched multi-slot (or MTP-enabled single-slot) decode
     if (engram_graft_) engram_graft_->begin_step_batch(slots, tokens);
-    stage_tokens_host(tokens, n_seqs);
-    for (int c = 0; c < C_; ++c) {
-      auto &S = cs_[static_cast<size_t>(c)];
-      S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(n_seqs) * kDim * sizeof(uint16_t));
-      k_unpack_emb(*S.q, S.emb_d, S.streams, n_seqs);
-    }
     if (n_seqs == 1) {
+      stage_tokens_host(tokens, 1);
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(1) * kDim * sizeof(uint16_t));
+        k_unpack_emb(*S.q, S.emb_d, S.streams, 1);
+      }
       const int s0 = slots[0];
       const int p0 = slot_pos_[static_cast<size_t>(s0)];
       run_all_blocks_core(s0, p0, 1, false, false, 0, true, -1, false, nullptr);
@@ -10222,10 +10416,14 @@ public:
         smap.seg_rows[r] = 1;
         if (dflash_) dsegs.push_back(arch::DFlash::Seg{smap.slot[r], smap.pos[r], smap.pos[r] + 1, tokens[r]});
       }
-      run_all_blocks_core(0, 0, n_seqs, false, false, 0, true, -1, false, &smap);
+      run_multi_graphed_or_eager(smap, tokens, /*need_tape=*/false, /*allow_graph=*/multi_step_graphs_on_);
       if (dflash_)
         dflash_->pass(dsegs, 1, 0, 0, n_seqs);
       if (has_mtp_ && depth_ > 0) {
+        // Drain async multi-slot graph/eager H2D copies before mtp_prime_row overwrites emb_host_pinned_[0].
+        for (int c = 0; c < C_; ++c)
+          cs_[static_cast<size_t>(c)].q->wait();
+        multi_stage_evs_.clear();
         for (int r = 0; r < n_seqs; ++r)
           mtp_prime_row(smap.slot[r], smap.pos[r], tokens[r], r);
       }
@@ -10306,7 +10504,8 @@ public:
       int total_rows = 0;
       for (int k = 0; k < n_seqs; ++k) {
         const auto &s = segments[static_cast<size_t>(k)];
-        ensure(s.slot >= 0 && s.slot < num_slots_ && !s.parent && s.tokens && s.rows >= 1,
+        ensure(s.slot >= 0 && s.slot < num_slots_ && !s.parent && s.tokens && s.rows >= 1 &&
+                   s.rows <= arch::nemochonk::kMaxSingleVerifyRows,
                "invalid multi-slot verify segment");
         ensure(!(seen_slots & (1u << s.slot)), "duplicate slot in multi-slot verify");
         seen_slots |= (1u << s.slot);
@@ -10333,139 +10532,18 @@ public:
       smap.count = total_rows;
       const bool need_tape = (total_rows > n_seqs);
       if (need_tape)
-        ensure(total_rows <= verify_tape_rows_, "multi-slot verify requires 16-row verify tape");
+        ensure(total_rows <= verify_tape_rows_, "multi-slot verify rows exceed verify_tape_rows_");
 
-      bool boundary_any = false;
-      uint16_t sparse_mask = 0;
-      int seg_p0_host[arch::nemochonk::kMaxSlots]{};
-      TpSegPos seg_p0{};
       for (int k = 0; k < n_seqs; ++k) {
         const int p0 = smap.pos[smap.seg_row0[k]];
-        const int sr = smap.seg_rows[k];
-        ensure(p0 >= 0 && sr >= 1 && p0 + sr <= ctx_, "multi-slot seg_p0 out of bounds");
-        seg_p0.p[k] = static_cast<int32_t>(p0);
-        seg_p0_host[k] = p0;
-        if (p0 < kDsaTop && p0 + sr > kDsaTop) boundary_any = true;
-        if (p0 >= kDsaTop)
-          sparse_mask |= static_cast<uint16_t>(1u << k);
+        ensure_kv_reserved(smap.seg_slot[k], static_cast<int64_t>(p0) + smap.seg_rows[k], "verify_multi");
       }
-      const uint64_t seg_buckets_sig =
-          arch::nemochonk::pack_seg_buckets_sig(seg_p0_host, smap.seg_rows, n_seqs, ctx_);
-      for (int k = 0; k < n_seqs; ++k)
-        ensure_kv_reserved(smap.seg_slot[k], static_cast<int64_t>(seg_p0.p[k]) + smap.seg_rows[k], "verify_multi");
-      const bool graft_fits = (!engram_graft_ || engram_graft_->alpha() == 0.0f || total_rows <= engram_graft_->max_rows());
-      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_ && graft_fits;
 
       if (engram_graft_) {
         std::vector<const int *> seg_parents(static_cast<size_t>(n_seqs), nullptr);
         engram_graft_->begin_verify_segments(slots_v, rows_v, toks_v.data(), seg_parents);
       }
-      stage_tokens_host(toks_v.data(), total_rows);
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(total_rows) * kDim * sizeof(uint16_t));
-        if (try_graph) {
-          // Upload live per-segment starting positions BY VALUE on EVERY call (capture & replay) before graph launch.
-          // Zero host stack pointer lifetime hazard (unlike async memcpy from stack array).
-          k_set_seg_pos(*S.q, S.pos_d, seg_p0, n_seqs);
-        }
-      }
-
-      bool replayed = false;
-      if (try_graph) {
-        const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
-        const auto sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
-        const uint8_t flags = static_cast<uint8_t>((graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity_ & 1u));
-        const MultiGraphKey mkey{sig, sparse_mask, seg_buckets_sig, flags};
-        auto git = multi_graphs_.find(mkey);
-        if (git == multi_graphs_.end()) {
-          namespace sx = sycl::ext::oneapi::experimental;
-          const uint32_t par0 = parity_;
-          std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
-          std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
-          if (graft_on) {
-            for (int c = 0; c < C_; ++c)
-              gs0.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
-                               cs_[static_cast<size_t>(c)].q->get_device());
-          }
-          for (int c = 0; c < C_; ++c)
-            gs.emplace_back(cs_[static_cast<size_t>(c)].q->get_context(),
-                            cs_[static_cast<size_t>(c)].q->get_device());
-          bool ok = false;
-          try {
-            if (graft_on) {
-              for (int c = 0; c < C_; ++c)
-                gs0[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-              run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/false,
-                                  -1, need_tape, &smap, sparse_mask, 0, 1, seg_buckets_sig);
-              for (int c = 0; c < C_; ++c)
-                gs0[static_cast<size_t>(c)].end_recording();
-              for (int c = 0; c < C_; ++c)
-                gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-              run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/true,
-                                  -1, need_tape, &smap, sparse_mask, 1, 40, seg_buckets_sig);
-              for (int c = 0; c < C_; ++c)
-                gs[static_cast<size_t>(c)].end_recording();
-            } else {
-              for (int c = 0; c < C_; ++c)
-                gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
-              run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/true,
-                                  -1, need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig);
-              for (int c = 0; c < C_; ++c)
-                gs[static_cast<size_t>(c)].end_recording();
-            }
-            GraphEntry ent;
-            ent.par_delta = parity_ - par0;
-            if (graft_on) {
-              for (int c = 0; c < C_; ++c)
-                ent.exec_l0.push_back(gs0[static_cast<size_t>(c)].finalize());
-            }
-            for (int c = 0; c < C_; ++c)
-              ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
-            parity_ = par0;
-            if (multi_graphs_.size() >= 64) {
-              for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].q->wait();
-              multi_graphs_.clear();
-            }
-            git = multi_graphs_.emplace(mkey, std::move(ent)).first;
-            ok = true;
-          } catch (const std::exception &ex) {
-            for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
-            for (auto &g : gs) { try { g.end_recording(); } catch (...) {} }
-            parity_ = par0;
-            multi_graphs_on_ = false;
-            std::fprintf(stderr, "NemoChonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
-                         C_, ex.what());
-          }
-          if (ok) {
-            if (graft_on) {
-              for (int c = 0; c < C_; ++c)
-                cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
-              engram_graft_->upload_staged_all(total_rows);
-            }
-            for (int c = 0; c < C_; ++c)
-              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
-            parity_ += git->second.par_delta;
-            replayed = true;
-          }
-        } else {
-          if (graft_on) {
-            for (int c = 0; c < C_; ++c)
-              cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
-            engram_graft_->upload_staged_all(total_rows);
-          }
-          for (int c = 0; c < C_; ++c)
-            cs_[static_cast<size_t>(c)].q->ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
-          parity_ += git->second.par_delta;
-          replayed = true;
-        }
-      }
-      if (!replayed) {
-        for (int c = 0; c < C_; ++c)
-          k_unpack_emb(*cs_[static_cast<size_t>(c)].q, cs_[static_cast<size_t>(c)].emb_d,
-                       cs_[static_cast<size_t>(c)].streams, total_rows);
-        run_all_blocks_core(0, 0, total_rows, false, false, 0, true, -1, need_tape, &smap, 0);
-      }
+      run_multi_graphed_or_eager(smap, toks_v.data(), need_tape, /*allow_graph=*/true);
       if (cap_on_) cap_rows_ = total_rows;
       verify_slots_ = std::move(slots_v);
       verify_seg_row0_ = std::move(row0_v);
@@ -10751,9 +10829,10 @@ public:
           groups[blk].push_back(k);
         }
         dflash_->save_step_features(total_done);
+        const int df_row_cap = dflash_row_cap();
         for (const auto &[blk, grp] : groups) {
           const auto chunks = arch::nemochonk::plan_dflash_chunks(
-              grp, p0_done, keep_done, blk, ctx_, arch::nemochonk::kMaxMultiVerifyRows, kernels::kMaxSegs);
+              grp, p0_done, keep_done, blk, ctx_, df_row_cap, kernels::kMaxSegs);
           for (const auto &ch : chunks) {
             const int cn = static_cast<int>(ch.seg_idx.size());
             int map[arch::DFlash::kRows] = {};

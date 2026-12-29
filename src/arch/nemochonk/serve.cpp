@@ -337,6 +337,16 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
                (mtp_dir.empty() ? 0.0 : double(eff_kv_tokens) * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);
     p.scratch_gib = std::max(0.5, o.reserve_gib) + 0.65;
+    if (o.slots > 1) {
+      // Prototype 3 (llm-yyi.3): 32-row multi-slot verify tape (+16 rows on device unless XEN_NEMO_RAM_TAPE=all)
+      // plus 16->32 head/sampler/dflash scratch delta (+0.016 GiB/card).
+      const char *md = std::getenv("XEN_NEMO_MULTI_DRAFT");
+      const bool multi_draft_on = !(md && md[0] == '0' && md[1] == '\0');
+      const int rt = parse_nemo_ram_tape_mode(std::getenv("XEN_NEMO_RAM_TAPE"));
+      const bool has_tape = multi_draft_on && (has_dflash || !mtp_dir.empty() || o.copy_lookup != 0);
+      const double extra_tape_gib = (has_tape && rt != 2) ? (16.0 * snapshot_gib(false) / double(o.tp)) : 0.0;
+      p.scratch_gib += extra_tape_gib + 0.016;
+    }
     p.prefix_gib = snapshots(o) * (snapshot_gib(!mtp_dir.empty()) + double(o.context) * kv_per_tok / (4. * gib));
     const auto host = util::host_mem();
     p.host_total_gib = host.total / gib;

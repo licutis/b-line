@@ -21,7 +21,7 @@
 namespace xenithium::nemochonk {
 
 struct GpuSampler {
-  static constexpr int kMaxRows = arch::nemochonk::kGpuSampleMaxRows; // 16
+  static constexpr int kMaxRows = arch::nemochonk::kGpuSampleMaxRows; // 32
   static_assert(kMaxRows >= arch::nemochonk::kMaxSlots, "GpuSampler::kMaxRows must cover all slots");
   static constexpr int kBins = 512;
   static constexpr float kBinScale = 20.0f; // bin width = 0.05 in (rmax - x)/T -> covers [0, 25.55)
@@ -49,11 +49,14 @@ struct GpuSampler {
     int32_t b[kMaxRows];
   };
   static_assert(sizeof(RowParam) == 48, "compact RowParam layout");
-  static_assert(sizeof(BatchParams) <= 1024, "BatchParams fits cleanly within Level Zero kernel arg limits");
-  static_assert(sizeof(BatchBcut) == 64, "compact BatchBcut layout");
+  static_assert(sizeof(BatchParams) == kMaxRows * sizeof(RowParam), "compact BatchParams layout");
+  static_assert(sizeof(BatchBcut) == kMaxRows * sizeof(int32_t), "compact BatchBcut layout");
 
-  // Device buffers owned by `head` (Card 1) and optional `peer_head` (Card 0). Total < 0.65 MiB VRAM at 16 rows.
+  // Device buffers owned by `head` (Card 1) and optional `peer_head` (Card 0).
   int cap_rows = 0;
+  BatchParams h_bp{};
+  RowParam *d_params = nullptr;
+  RowParam *peer_d_params = nullptr;
   uint32_t *hist_cnt = nullptr;
   float *hist_mass = nullptr;
   int32_t *row_bcut = nullptr;
@@ -80,6 +83,7 @@ struct GpuSampler {
     const size_t R = size_t(std::max(0, std::min(max_rows, kMaxRows)));
     cap_rows = static_cast<int>(R);
     if (R == 0) return;
+    d_params = head.alloc<RowParam>(R);
     hist_cnt = head.alloc<uint32_t>(R * kBins);
     hist_mass = head.alloc<float>(R * kBins);
     row_bcut = head.alloc<int32_t>(R);
@@ -89,6 +93,7 @@ struct GpuSampler {
     cand_count = head.alloc<uint32_t>(R);
     out_tok = head.alloc<int32_t>(R);
     if (peer_head) {
+      peer_d_params = peer_head->alloc<RowParam>(R);
       peer_hist_cnt = peer_head->alloc<uint32_t>(R * kBins);
       peer_hist_mass = peer_head->alloc<float>(R * kBins);
       stage_hist_cnt = head.alloc<uint32_t>(R * kBins);
@@ -125,7 +130,7 @@ struct GpuSampler {
     return -sycl::log(-sycl::log(u));
   }
 
-  static void launch_hist(sycl::queue &q, const float *logits, int rows, int cols, const BatchParams &bp,
+  static void launch_hist(sycl::queue &q, const float *logits, int rows, int cols, const RowParam *params,
                           uint32_t *h_cnt, float *h_mass) {
     q.memset(h_cnt, 0, size_t(rows) * kBins * sizeof(uint32_t));
     q.memset(h_mass, 0, size_t(rows) * kBins * sizeof(float));
@@ -138,7 +143,7 @@ struct GpuSampler {
         const int r = g / n_chunks;
         const int c = g % n_chunks;
         const int tid = int(it.get_local_linear_id());
-        const RowParam rp = bp.p[r];
+        const RowParam rp = params[r];
         if (rp.inv_t <= 0.0f) // uniform across work-group
           return;
         l_cnt[tid] = 0u;
@@ -195,7 +200,7 @@ struct GpuSampler {
   }
 
   static void launch_gather(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
-                            const BatchParams &bp, const int32_t *bcuts, float *c_val, int32_t *c_id,
+                            const RowParam *params, const int32_t *bcuts, float *c_val, int32_t *c_id,
                             uint32_t *c_cnt) {
     q.memset(c_cnt, 0, size_t(rows) * sizeof(uint32_t));
     const int n_chunks = (cols + kChunkSize - 1) / kChunkSize;
@@ -204,7 +209,7 @@ struct GpuSampler {
       const int r = g / n_chunks;
       const int c = g % n_chunks;
       const int tid = int(it.get_local_linear_id());
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params[r];
       const int bcut = bcuts[r];
       if (rp.inv_t <= 0.0f || bcut < 0)
         return;
@@ -240,7 +245,7 @@ struct GpuSampler {
   static constexpr int kGatherChunk = 4096;
 
   // Zero-global-atomic, zero-bin511-CAS histogram: 16 WGs/row into private partials + 1-WG/row reduction.
-  static void launch_hist_fast(sycl::queue &q, const float *logits, int rows, int cols, const BatchParams &bp,
+  static void launch_hist_fast(sycl::queue &q, const float *logits, int rows, int cols, const RowParam *params,
                                uint32_t *part_cnt, float *part_mass, uint32_t *h_cnt, float *h_mass) {
     const int chunk = (cols + kPartWGs - 1) / kPartWGs;
     q.submit([&](sycl::handler &h) {
@@ -251,7 +256,7 @@ struct GpuSampler {
         const int r = g / kPartWGs;
         const int c = g % kPartWGs;
         const int tid = int(it.get_local_linear_id());
-        const RowParam rp = bp.p[r];
+        const RowParam rp = params[r];
         if (rp.inv_t <= 0.0f)
           return;
         l_cnt[tid] = 0u;
@@ -311,7 +316,7 @@ struct GpuSampler {
     q.parallel_for(sycl::nd_range<1>(size_t(rows) * kWG, kWG), [=](sycl::nd_item<1> it) {
       const int r = int(it.get_group_linear_id());
       const int tid = int(it.get_local_linear_id());
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params[r];
       const size_t row_off = size_t(r) * kBins;
       if (rp.inv_t <= 0.0f) {
         h_cnt[row_off + size_t(tid)] = 0u;
@@ -358,7 +363,7 @@ struct GpuSampler {
   // 256-bin register-tail histogram + inline candidate gather into ONE contiguous RowStage buffer per row.
   // Eliminates ~98-99% of SLM float CAS atomics (all d >= 12.75 stay in registers!) and collapses 5 D2H memcpys -> 1!
   static void launch_hist_fast_inline(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
-                                      const BatchParams &bp, uint32_t *part_cnt, float *part_mass,
+                                      const RowParam *params, uint32_t *part_cnt, float *part_mass,
                                       uint32_t *c_cnt, RowStage *stage) {
     q.memset(c_cnt, 0, size_t(rows) * sizeof(uint32_t));
     const int chunk = (cols + kPartWGs - 1) / kPartWGs;
@@ -371,7 +376,7 @@ struct GpuSampler {
         const int r = g / kPartWGs;
         const int c = g % kPartWGs;
         const int tid = int(it.get_local_linear_id());
-        const RowParam rp = bp.p[r];
+        const RowParam rp = params[r];
         if (rp.inv_t <= 0.0f)
           return;
         l_cnt[tid] = 0u;
@@ -434,7 +439,7 @@ struct GpuSampler {
     q.parallel_for(sycl::nd_range<1>(size_t(rows) * kWG, kWG), [=](sycl::nd_item<1> it) {
       const int r = int(it.get_group_linear_id());
       const int tid = int(it.get_local_linear_id());
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params[r];
       if (rp.inv_t <= 0.0f) {
         stage[r].hist_cnt[tid] = 0u;
         stage[r].hist_mass[tid] = 0.0f;
@@ -460,7 +465,7 @@ struct GpuSampler {
 
   // Coarsened compact-stride candidate gather with by-value cutoff bins (zero H2D bcut copy, tight D2H transfer).
   static void launch_gather_bcut(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
-                                 const BatchParams &bp, const BatchBcut &bcuts, int stride, float *c_val,
+                                 const RowParam *params, const BatchBcut &bcuts, int stride, float *c_val,
                                  int32_t *c_id, uint32_t *c_cnt) {
     q.memset(c_cnt, 0, size_t(rows) * sizeof(uint32_t));
     const int n_chunks = (cols + kGatherChunk - 1) / kGatherChunk;
@@ -470,7 +475,7 @@ struct GpuSampler {
       const int r = g / n_chunks;
       const int c = g % n_chunks;
       const int tid = int(it.get_local_linear_id());
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params[r];
       const int bcut = bcuts.b[r];
       if (rp.inv_t <= 0.0f || bcut < 0)
         return;
@@ -507,11 +512,11 @@ struct GpuSampler {
               int32_t *out) {
     if (rows < 1 || rows > cap_rows || rows > kMaxRows)
       return false;
-    BatchParams bp{};
+    h_bp = BatchParams{};
     std::array<int32_t, kMaxRows> staged_greedy{};
     bool any_stochastic = false;
     for (int r = 0; r < rows; ++r) {
-      auto &rp = bp.p[r];
+      auto &rp = h_bp.p[r];
       rp.row_max = row_maxes[r];
       rp.greedy = greedy_picks[r];
       if (!std::isfinite(rp.row_max) || rp.greedy < 0)
@@ -541,10 +546,12 @@ struct GpuSampler {
     const bool tp2 = (q0 != nullptr && logits0 != nullptr);
     const int col_base1 = tp2 ? cols0 : 0;
 
-    // 1. Histogram + full-vocab partition sum Z
-    launch_hist(q1, logits1, rows, cols1, bp, hist_cnt, hist_mass);
+    // 1. Upload device RowParams + Histogram + full-vocab partition sum Z
+    q1.memcpy(d_params, h_bp.p, size_t(rows) * sizeof(RowParam));
+    if (tp2) q0->memcpy(peer_d_params, h_bp.p, size_t(rows) * sizeof(RowParam));
+    launch_hist(q1, logits1, rows, cols1, d_params, hist_cnt, hist_mass);
     if (tp2) {
-      launch_hist(*q0, logits0, rows, cols0, bp, peer_hist_cnt, peer_hist_mass);
+      launch_hist(*q0, logits0, rows, cols0, peer_d_params, peer_hist_cnt, peer_hist_mass);
       const size_t n_bins = size_t(rows) * kBins;
       std::vector<uint32_t> h_pc(n_bins);
       std::vector<float> h_pm(n_bins);
@@ -563,13 +570,14 @@ struct GpuSampler {
     }
 
     // 2. Find exact cutoff bin b_cut per row (1 work-item per row)
+    const RowParam *params_d = d_params;
     uint32_t *hc = hist_cnt;
     float *hm = hist_mass;
     int32_t *bcut_d = row_bcut;
     float *zfull_d = row_z_full;
     q1.parallel_for(sycl::range<1>(size_t(rows)), [=](sycl::id<1> id) {
       const int r = int(id[0]);
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params_d[r];
       if (rp.inv_t <= 0.0f) {
         bcut_d[r] = -1;
         zfull_d[r] = 0.0f;
@@ -628,9 +636,9 @@ struct GpuSampler {
       std::array<int32_t, kMaxRows> h_bcut{};
       q1.memcpy(h_bcut.data(), row_bcut, size_t(rows) * sizeof(int32_t)).wait_and_throw();
       q0->memcpy(peer_bcut, h_bcut.data(), size_t(rows) * sizeof(int32_t));
-      launch_gather(*q0, logits0, rows, cols0, 0, bp, peer_bcut, peer_cand_val, peer_cand_id, peer_cand_count);
+      launch_gather(*q0, logits0, rows, cols0, 0, peer_d_params, peer_bcut, peer_cand_val, peer_cand_id, peer_cand_count);
     }
-    launch_gather(q1, logits1, rows, cols1, col_base1, bp, row_bcut, cand_val, cand_id, cand_count);
+    launch_gather(q1, logits1, rows, cols1, col_base1, d_params, row_bcut, cand_val, cand_id, cand_count);
 
     if (tp2) {
       std::array<uint32_t, kMaxRows> h_pcnt{};
@@ -693,7 +701,7 @@ struct GpuSampler {
       h.parallel_for(sycl::nd_range<1>(size_t(rows) * kWG, kWG), [=](sycl::nd_item<1> it) {
         const int r = int(it.get_group_linear_id());
         const int tid = int(it.get_local_linear_id());
-        const RowParam rp = bp.p[r];
+        const RowParam rp = params_d[r];
         if (rp.inv_t <= 0.0f) {
           if (tid == 0)
             ot[r] = rp.greedy;

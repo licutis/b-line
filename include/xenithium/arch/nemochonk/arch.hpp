@@ -25,8 +25,10 @@ inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
 // One context ceiling for the planner, the server options and the runtime (up to 1M tokens with --kv int4).
 inline constexpr int64_t kMaxContext = 1048576;
 inline constexpr int kMaxSlots = 16;
-// Max verify/decode rows handled on-device by GpuSampler / TpGpuSampler (covers DBlaze-2 depth 1..15 / --drafter-tree-wide 11..15).
-inline constexpr int kGpuSampleMaxRows = 16;
+// Single-slot DBlaze-2 block_size / tree-verify ceiling (1..15 drafts -> up to 16 verify rows).
+inline constexpr int kMaxSingleVerifyRows = 16;
+// Max verify/decode rows handled on-device by GpuSampler / TpGpuSampler (covers multi-slot c=8 x depth=3 and c=16 x depth=1).
+inline constexpr int kGpuSampleMaxRows = 32;
 inline constexpr bool context_supported(int64_t context, int64_t least = 1) {
   return context >= least && context <= kMaxContext;
 }

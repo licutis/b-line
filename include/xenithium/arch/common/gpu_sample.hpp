@@ -20,7 +20,7 @@
 namespace xenithium::arch {
 
 struct TpGpuSampler {
-  static constexpr int kMaxRows = 16;
+  static constexpr int kMaxRows = 32;
   static constexpr int kWG = 256;
   static constexpr int kPartWGs = 16;
   static constexpr int kGatherChunk = 4096;
@@ -51,8 +51,8 @@ struct TpGpuSampler {
     int32_t b[kMaxRows];
   };
   static_assert(sizeof(RowParam) == 48, "compact RowParam layout");
-  static_assert(sizeof(BatchParams) <= 1024, "BatchParams fits within Level Zero kernel arg limits");
-  static_assert(sizeof(BatchBcut) == 64, "compact BatchBcut layout");
+  static_assert(sizeof(BatchParams) == kMaxRows * sizeof(RowParam), "compact BatchParams layout");
+  static_assert(sizeof(BatchBcut) == kMaxRows * sizeof(int32_t), "compact BatchBcut layout");
 
   struct alignas(64) RowStage {
     uint32_t hist_cnt[kFastBins];
@@ -79,6 +79,7 @@ struct TpGpuSampler {
   std::vector<sycl::queue *> qs;
 
   // Per-card device buffers
+  std::vector<RowParam *> d_params;
   std::vector<uint32_t *> part_cnt;
   std::vector<float *> part_mass;
   std::vector<RowStage *> d_stage;
@@ -90,6 +91,7 @@ struct TpGpuSampler {
   std::vector<RowMaxOut *> d_rmax;
 
   // Per-card host-pinned staging buffers
+  std::vector<RowParam *> h_params;
   std::vector<RowStage *> h_stage;
   std::vector<uint32_t *> h_cand_count;
   std::vector<float *> h_cand_val;
@@ -150,7 +152,7 @@ struct TpGpuSampler {
   // Single-pass full-vocab (or min_p-filtered) coupled Gumbel-max argmax on device (8 B D2H per card per row).
   template <bool RoundBf16>
   static void launch_gumbel_argmax(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
-                                   const BatchParams &bp, float *part_max, int32_t *part_id, RowMaxOut *rmax_out) {
+                                   const RowParam *params, float *part_max, int32_t *part_id, RowMaxOut *rmax_out) {
     const int chunk = (cols + kPartWGs - 1) / kPartWGs;
     q.submit([&](sycl::handler &h) {
       sycl::local_accessor<float, 1> s_val(kWG, h);
@@ -160,7 +162,7 @@ struct TpGpuSampler {
         const int r = g / kPartWGs;
         const int c = g % kPartWGs;
         const int tid = int(it.get_local_linear_id());
-        const RowParam rp = bp.p[r];
+        const RowParam rp = params[r];
         if (!is_direct_gumbel(rp)) return;
         const size_t row_base = size_t(r) * size_t(cols);
         const int col0 = c * chunk;
@@ -211,7 +213,7 @@ struct TpGpuSampler {
       const int r = int(it.get_group_linear_id());
       const int tid = int(it.get_local_linear_id());
       if (tid != 0) return;
-      if (!is_direct_gumbel(bp.p[r])) {
+      if (!is_direct_gumbel(params[r])) {
         rmax_out[r] = RowMaxOut{-std::numeric_limits<float>::infinity(), -1};
         return;
       }
@@ -301,7 +303,7 @@ struct TpGpuSampler {
   // Phase 1: 256-bin register-tail histogram + inline candidate gather into ONE contiguous RowStage per row.
   template <bool RoundBf16>
   static void launch_hist_fast_inline(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
-                                      const BatchParams &bp, uint32_t *part_cnt_buf, float *part_mass_buf,
+                                      const RowParam *params, uint32_t *part_cnt_buf, float *part_mass_buf,
                                       uint32_t *c_cnt, RowStage *stage) {
     q.memset(c_cnt, 0, size_t(rows) * sizeof(uint32_t));
     const int chunk = (cols + kPartWGs - 1) / kPartWGs;
@@ -314,7 +316,7 @@ struct TpGpuSampler {
         const int r = g / kPartWGs;
         const int c = g % kPartWGs;
         const int tid = int(it.get_local_linear_id());
-        const RowParam rp = bp.p[r];
+        const RowParam rp = params[r];
         if (rp.inv_t <= 0.0f || is_direct_gumbel(rp)) return;
         l_cnt[tid] = 0u;
         l_mass[tid] = 0.0f;
@@ -374,7 +376,7 @@ struct TpGpuSampler {
     q.parallel_for(sycl::nd_range<1>(size_t(rows) * kWG, kWG), [=](sycl::nd_item<1> it) {
       const int r = int(it.get_group_linear_id());
       const int tid = int(it.get_local_linear_id());
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params[r];
       if (rp.inv_t <= 0.0f || is_direct_gumbel(rp)) {
         stage[r].hist_cnt[tid] = 0u;
         stage[r].hist_mass[tid] = 0.0f;
@@ -399,7 +401,7 @@ struct TpGpuSampler {
   // Phase 2 (rare fallback when inline cap exceeded): coarsened candidate gather with by-value bcut.
   template <bool RoundBf16>
   static void launch_gather_bcut(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
-                                 const BatchParams &bp, const BatchBcut &bcuts, int stride, float *c_val,
+                                 const RowParam *params, const BatchBcut &bcuts, int stride, float *c_val,
                                  int32_t *c_id, uint32_t *c_cnt) {
     q.memset(c_cnt, 0, size_t(rows) * sizeof(uint32_t));
     const int n_chunks = (cols + kGatherChunk - 1) / kGatherChunk;
@@ -409,7 +411,7 @@ struct TpGpuSampler {
       const int r = g / n_chunks;
       const int c = g % n_chunks;
       const int tid = int(it.get_local_linear_id());
-      const RowParam rp = bp.p[r];
+      const RowParam rp = params[r];
       const int bcut = bcuts.b[r];
       if (rp.inv_t <= 0.0f || bcut < 0) return;
       const size_t row_base = size_t(r) * size_t(cols);
@@ -444,6 +446,7 @@ struct TpGpuSampler {
     if (C < 1 || max_rows < 1) return;
     const size_t R = static_cast<size_t>(max_rows);
     const size_t uC = static_cast<size_t>(C);
+    d_params.resize(uC, nullptr);
     part_cnt.resize(uC, nullptr);
     part_mass.resize(uC, nullptr);
     d_stage.resize(uC, nullptr);
@@ -453,6 +456,7 @@ struct TpGpuSampler {
     d_part_max.resize(uC, nullptr);
     d_part_id.resize(uC, nullptr);
     d_rmax.resize(uC, nullptr);
+    h_params.resize(uC, nullptr);
     h_stage.resize(uC, nullptr);
     h_cand_count.resize(uC, nullptr);
     h_cand_val.resize(uC, nullptr);
@@ -463,6 +467,7 @@ struct TpGpuSampler {
     for (int c = 0; c < C; ++c) {
       const size_t uc = static_cast<size_t>(c);
       auto &q = *qs[uc];
+      d_params[uc] = sycl::aligned_alloc_device<RowParam>(4096, R, q);
       part_cnt[uc] = sycl::aligned_alloc_device<uint32_t>(4096, R * kPartWGs * kFastBins, q);
       part_mass[uc] = sycl::aligned_alloc_device<float>(4096, R * kPartWGs * kFastBins, q);
       d_stage[uc] = sycl::aligned_alloc_device<RowStage>(4096, R, q);
@@ -472,13 +477,14 @@ struct TpGpuSampler {
       d_part_max[uc] = sycl::aligned_alloc_device<float>(4096, R * kPartWGs, q);
       d_part_id[uc] = sycl::aligned_alloc_device<int32_t>(4096, R * kPartWGs, q);
       d_rmax[uc] = sycl::aligned_alloc_device<RowMaxOut>(4096, R, q);
+      h_params[uc] = sycl::malloc_host<RowParam>(R, q);
       h_stage[uc] = sycl::malloc_host<RowStage>(R, q);
       h_cand_count[uc] = sycl::malloc_host<uint32_t>(R, q);
       h_cand_val[uc] = sycl::malloc_host<float>(R * kMaxCands, q);
       h_cand_id[uc] = sycl::malloc_host<int32_t>(R * kMaxCands, q);
       h_rmax[uc] = sycl::malloc_host<RowMaxOut>(R, q);
-      if (!part_cnt[uc] || !part_mass[uc] || !d_stage[uc] || !cand_val[uc] || !cand_id[uc] || !cand_count[uc] ||
-          !d_part_max[uc] || !d_part_id[uc] || !d_rmax[uc] ||
+      if (!d_params[uc] || !part_cnt[uc] || !part_mass[uc] || !d_stage[uc] || !cand_val[uc] || !cand_id[uc] ||
+          !cand_count[uc] || !d_part_max[uc] || !d_part_id[uc] || !d_rmax[uc] || !h_params[uc] ||
           !h_stage[uc] || !h_cand_count[uc] || !h_cand_val[uc] || !h_cand_id[uc] || !h_rmax[uc]) {
         free_all();
         throw std::runtime_error("TpGpuSampler: device/host-pinned staging allocation failed");
@@ -493,6 +499,7 @@ struct TpGpuSampler {
       auto &q = *qs[uc];
       try { q.wait(); } catch (...) {}
       auto fr = [&](void *p) { if (p) { try { sycl::free(p, q); } catch (...) {} } };
+      if (uc < d_params.size()) fr(d_params[uc]);
       if (uc < part_cnt.size()) fr(part_cnt[uc]);
       if (uc < part_mass.size()) fr(part_mass[uc]);
       if (uc < d_stage.size()) fr(d_stage[uc]);
@@ -502,12 +509,14 @@ struct TpGpuSampler {
       if (uc < d_part_max.size()) fr(d_part_max[uc]);
       if (uc < d_part_id.size()) fr(d_part_id[uc]);
       if (uc < d_rmax.size()) fr(d_rmax[uc]);
+      if (uc < h_params.size()) fr(h_params[uc]);
       if (uc < h_stage.size()) fr(h_stage[uc]);
       if (uc < h_cand_count.size()) fr(h_cand_count[uc]);
       if (uc < h_cand_val.size()) fr(h_cand_val[uc]);
       if (uc < h_cand_id.size()) fr(h_cand_id[uc]);
       if (uc < h_rmax.size()) fr(h_rmax[uc]);
     }
+    d_params.clear();
     part_cnt.clear();
     part_mass.clear();
     d_stage.clear();
@@ -517,6 +526,7 @@ struct TpGpuSampler {
     d_part_max.clear();
     d_part_id.clear();
     d_rmax.clear();
+    h_params.clear();
     h_stage.clear();
     h_cand_count.clear();
     h_cand_val.clear();
@@ -605,13 +615,21 @@ struct TpGpuSampler {
       return true;
     }
 
+    // Upload RowParam[0..rows-1] once per card into device USM (8 B ptr kernel arg; supports 32 rows safely).
+    const size_t param_bytes = static_cast<size_t>(rows) * sizeof(RowParam);
+    for (int c = 0; c < C; ++c) {
+      const size_t uc = static_cast<size_t>(c);
+      std::memcpy(h_params[uc], bp.p, param_bytes);
+      qs[uc]->memcpy(d_params[uc], h_params[uc], param_bytes);
+    }
+
     // Fast path for unfiltered / min_p-only coupled Gumbel-max rows (e.g. OpenAI/Hy4.1 default top_p=1.0, top_k=0):
     // 1 single-pass on-device reduction + 8 B D2H/card/row, bypassing histogram & CPU fallback completely.
     if (any_direct_gumbel) {
       for (int c = 0; c < C; ++c) {
         const size_t uc = static_cast<size_t>(c);
         auto &q = *qs[uc];
-        launch_gumbel_argmax<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, bp,
+        launch_gumbel_argmax<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, d_params[uc],
                                         d_part_max[uc], d_part_id[uc], d_rmax[uc]);
         q.memcpy(h_rmax[uc], d_rmax[uc], static_cast<size_t>(rows) * sizeof(RowMaxOut));
       }
@@ -644,7 +662,7 @@ struct TpGpuSampler {
     for (int c = 0; c < C; ++c) {
       const size_t uc = static_cast<size_t>(c);
       auto &q = *qs[uc];
-      launch_hist_fast_inline<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, bp,
+      launch_hist_fast_inline<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, d_params[uc],
                                          part_cnt[uc], part_mass[uc], cand_count[uc], d_stage[uc]);
       q.memcpy(h_stage[uc], d_stage[uc], stage_bytes);
     }
@@ -848,7 +866,7 @@ struct TpGpuSampler {
       for (int c = 0; c < C; ++c) {
         const size_t uc = static_cast<size_t>(c);
         auto &q = *qs[uc];
-        launch_gather_bcut<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, bp, bcut, stride,
+        launch_gather_bcut<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, d_params[uc], bcut, stride,
                                       cand_val[uc], cand_id[uc], cand_count[uc]);
         q.memcpy(h_cand_count[uc], cand_count[uc], static_cast<size_t>(rows) * sizeof(uint32_t));
         q.memcpy(h_cand_val[uc], cand_val[uc], cand_elems * sizeof(float));

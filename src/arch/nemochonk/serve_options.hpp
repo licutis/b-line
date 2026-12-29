@@ -70,14 +70,14 @@ inline void validate_serve_options(const serve::Options &o, bool allow_dflash = 
 // when the user omits --drafter-tree-wide / --drafter-cut, avoiding the 512-expert wide=15/cut=0.02
 // verify cliff while keeping Muse/Qwen35 global options untouched and honoring every explicit CLI/env override.
 inline int resolve_dflash_tree(const serve::Options &o) {
-  constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1;
+  constexpr int kMaxDraftDepth = kMaxSingleVerifyRows - 1;
   if (o.drafter_depth > 0 && !o.drafter_tree_explicit)
     return 0;
   return std::clamp(o.drafter_tree, 0, kMaxDraftDepth);
 }
 
 inline int resolve_dflash_tree_wide(const serve::Options &o) {
-  constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1;
+  constexpr int kMaxDraftDepth = kMaxSingleVerifyRows - 1;
   const int tree = resolve_dflash_tree(o);
   if (!o.drafter_tree_wide_explicit && o.drafter_depth <= 0 && tree > 0)
     return o.tp >= 4 ? 7 : 5;
@@ -90,10 +90,10 @@ inline double resolve_dflash_cut(const serve::Options &o) {
   return std::clamp(o.drafter_cut, 0.0, 1.0);
 }
 
-// Resolve DBlaze-2 draft depth from --drafter-depth / --drafter-tree-wide, clamped to [1, kGpuSampleMaxRows - 1]
-// so 1 + depth <= 16 fits both the 16-row on-device GDP verify tape and 16-row GPU sampler with zero CPU fallback.
+// Resolve DBlaze-2 draft depth from --drafter-depth / --drafter-tree-wide, clamped to [1, kMaxSingleVerifyRows - 1]
+// so single-slot 1 + depth <= 16 matches DBlaze-2's block_size=16 with zero CPU fallback.
 inline int resolve_dflash_depth(const serve::Options &o) {
-  constexpr int kMaxDraftDepth = kGpuSampleMaxRows - 1; // 15 drafts -> 16 verify rows
+  constexpr int kMaxDraftDepth = kMaxSingleVerifyRows - 1; // 15 drafts -> 16 verify rows
   if (o.drafter_depth > 0)
     return std::min(o.drafter_depth, kMaxDraftDepth);
   if (resolve_dflash_tree(o) > 0)
