@@ -1797,7 +1797,7 @@ void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uin
 void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
                               const int32_t *pos_d, MultiAttendMeta meta, int lh, int rows, int nsplit,
                               float *partials, bf16 *result_bf16) {
-  if (rows <= 0 || rows > 16)
+  if (rows <= 0 || rows > 16 || lh <= 0 || nsplit <= 0)
     return;
   constexpr int kNW = 4;
   constexpr int kDPT = kDsaDim / kNW;
@@ -2061,7 +2061,7 @@ void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, con
 void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
                             const int32_t *pos_d, MultiAttendMeta meta, int lh, int rows, int nsplit,
                             float *partials, bf16 *result_bf16) {
-  if (rows <= 0 || rows > 16)
+  if (rows <= 0 || rows > 16 || lh <= 0 || nsplit <= 0)
     return;
   constexpr int kNW = 4;
   constexpr int kDPT = kDsaDim / kNW;

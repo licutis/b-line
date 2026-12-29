@@ -69,7 +69,7 @@ class DenseM4;
 // STREAM: the weight loads and prefetches past L2 (DenseL2::stream; the 1-8-row shapes only).
 template <int M, DenseKind KIND, int KS, bool RQ = false, int MC = M, bool STREAM = false, bool SQRELU = false, Epi EPI = Epi::kStoreF32>
 sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, void *yout_v, RotQuantJob rq = {}, int live = MC, EpiOut eo = {}) {
-  static_assert(!SQRELU || (!RQ && KIND != DenseKind::i2 && M <= kStreamMaxShape), "dense sqrelu: 1..8 rows bf16/i8 only");
+  static_assert(!SQRELU || (!RQ && KIND != DenseKind::i2 && M <= kStepRows32), "dense sqrelu: 1..32 rows bf16/i8 only");
   static_assert(!SQRELU || EPI == Epi::kStoreBf16, "dense sqrelu stores bf16");
   static_assert(EPI != Epi::kAccumF32 || (KIND != DenseKind::i2 && MC <= 64), "dense accum: bf16/i8 weights, <= 64 rows");
   static_assert(!STREAM || M <= kStreamMaxShape, "dense: weights past L2 at the 1-8-row shapes only");
@@ -219,13 +219,15 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, void
 // rows per call (rows >= live read 0 and are not stored). A row's sum is the same chain over the same operands in the
 // same k order as in its 8-row launch, the parts summed in part order: the same bits. The halves / quarters form above
 // loads and widens the tile once per half or quarter.
-template <DenseKind KIND, int KS, int R, bool Multi, Epi EPI = Epi::kStoreF32>
+template <DenseKind KIND, int KS, int R, bool Multi, Epi EPI = Epi::kStoreF32, bool STREAM = false, bool SQRELU = false>
 class DenseC;
-template <DenseKind KIND, int KS, int R, bool Multi, Epi EPI = Epi::kStoreF32>
+template <DenseKind KIND, int KS, int R, bool Multi, Epi EPI = Epi::kStoreF32, bool STREAM = false, bool SQRELU = false>
 sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeights &dw, float *yout,
                      const void *upper, const float *upper_scale, EpiOut eo = {}) {
   static_assert(EPI != Epi::kAccumF32 || (KIND != DenseKind::i2 && R <= 64), "dense accum: bf16/i8 weights, <= 64 rows");
   static_assert(R == 16 || R == 32 || R == 64, "dense C form: 16, 32 or 64 rows");
+  static_assert(!STREAM || (!Multi && R <= 32), "dense C stream: single-plane 16/32-row decode only");
+  static_assert(!SQRELU || (!Multi && R <= 32 && EPI == Epi::kStoreBf16), "dense C sqrelu: single-plane 16/32-row bf16 only");
   // 64 rows = eight 8-row chains on each widened call (one weight read for the step),
   // A in two 32-row 2D loads (the 2D block's height limit), the k parts reduced per 32-row half (SLM).
   const int n = dw.n, k = dw.k, tiles = n / kW, groups = k / kGroup, tail = (k % kGroup) / kKCall;
@@ -236,7 +238,7 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
   constexpr int NCH = R / 8;
   const int blocks = Multi ? (rows + R - 1) / R : 1;
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<DenseC<KIND, KS, R, Multi, EPI>>(sycl::nd_range<1>(static_cast<size_t>(pitch / kW) * blocks * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    h.parallel_for<DenseC<KIND, KS, R, Multi, EPI, STREAM, SQRELU>>(sycl::nd_range<1>(static_cast<size_t>(pitch / kW) * blocks * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<KS * (R > 32 ? 32 : R) * kW * sizeof(float)>();
       // Adjacent groups can reuse the same weight tile across prompt
       // blocks. Each block has its own SLM and keeps the decode K order.
@@ -255,7 +257,7 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
       esimd::simd<float, 8 * kW> c0(0.f), c1(0.f), c2(0.f), c3(0.f), c4(0.f), c5(0.f), c6(0.f), c7(0.f);
       constexpr int kLR = R > 32 ? 32 : R;  // rows of one 2D A load
       auto call = [&](size_t elem, int k0) SYCL_ESIMD_FUNCTION {
-        const esimd::simd<bf16, kCallElems> b = load_call<KIND>(w, elem);
+        const esimd::simd<bf16, kCallElems> b = load_call<KIND, STREAM>(w, elem);
         {
           esimd::simd<uint16_t, kLR * kKCall> u = esimd::load_2d<uint16_t, kKCall, kLR>(x16, k * 2 - 1, live - 1, k * 2 - 1, k0, 0);
           esimd::simd<bf16, kLR * kKCall> at = u.template bit_cast_view<bf16>().read();
@@ -283,9 +285,11 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
           constexpr int kEB = KIND == DenseKind::bf16 ? 2 : 1, kBytes = kDenseCalls * kCallElems * kEB;
           const uint8_t *nb = static_cast<const uint8_t *>(w) + ((static_cast<size_t>(g) + 1) * tiles + t) * (kDenseCalls * kCallElems) * kEB;
 #pragma unroll
-          for (int j = 0; j < kBytes / 256; ++j)
-            esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nb + j * 256),
-                                          esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+          for (int j = 0; j < kBytes / 256; ++j) {
+            const uint32_t *line = reinterpret_cast<const uint32_t *>(nb + j * 256);
+            if constexpr (STREAM) esimd::prefetch<uint32_t, 64>(line, kPastL2);
+            else esimd::prefetch<uint32_t, 64>(line, kThroughL2);
+          }
         }
         const size_t base = (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems);
 #pragma unroll
@@ -299,7 +303,14 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
         // #175-C: the i8 scale is indexed by the COLUMN tile, not the work-group index. `col` is the tile index
         // (Multi false); Multi true is never used with the new epilogues (asserted below).
         if constexpr (KIND == DenseKind::i8) v *= esimd::block_load<float, kW>(scale + col * kW);
-        if constexpr (EPI == Epi::kAccumF32) {
+        if constexpr (SQRELU) {
+          static_assert(!Multi, "dense sqrelu: single plane only");
+          const esimd::simd<float, kW> pos = esimd::max<float>(v, esimd::simd<float, kW>(0.f)) * (1.f / 16.f);
+          const esimd::simd<float, kW> em2 = esimd::exp(-2.f * pos);
+          const esimd::simd<float, kW> u = 16.f * ((1.f - em2) / (1.f + em2));
+          const esimd::simd<bf16, kW> ho = u * u;
+          ho.copy_to(reinterpret_cast<bf16 *>(yout) + static_cast<size_t>(first + r) * n + static_cast<size_t>(col) * kW);
+        } else if constexpr (EPI == Epi::kAccumF32) {
           static_assert(!Multi, "dense accum: single plane only");
           // #175-A: `t` is the work-group index, not the column tile. Using it here accumulates past the end of
           // the row (OOB read+write on eo.acc) or into the wrong column. The kStoreF32 branch below uses `col`.
@@ -348,14 +359,23 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
     });
   });
 }
-template <DenseKind KIND, int R, bool Multi = false, Epi EPI = Epi::kStoreF32>
+template <DenseKind KIND, int R, bool Multi = false, Epi EPI = Epi::kStoreF32, bool STREAM = false, bool SQRELU = false>
 sycl::event dispatch_c(sycl::queue &q, int live, const bf16 *x, const DenseWeights &w, float *y, int ks,
                        const void *upper = nullptr, const float *upper_scale = nullptr, EpiOut eo = {}) {
-  if (ks >= 16) return launch_c<KIND, 16, R, Multi, EPI>(q, live, x, w, y, upper, upper_scale, eo);
-  if (ks >= 8) return launch_c<KIND, 8, R, Multi, EPI>(q, live, x, w, y, upper, upper_scale, eo);
-  if (ks >= 4) return launch_c<KIND, 4, R, Multi, EPI>(q, live, x, w, y, upper, upper_scale, eo);
-  if (ks >= 2) return launch_c<KIND, 2, R, Multi, EPI>(q, live, x, w, y, upper, upper_scale, eo);
-  return launch_c<KIND, 1, R, Multi, EPI>(q, live, x, w, y, upper, upper_scale, eo);
+  if (ks >= 16) return launch_c<KIND, 16, R, Multi, EPI, STREAM, SQRELU>(q, live, x, w, y, upper, upper_scale, eo);
+  if (ks >= 8) return launch_c<KIND, 8, R, Multi, EPI, STREAM, SQRELU>(q, live, x, w, y, upper, upper_scale, eo);
+  if (ks >= 4) return launch_c<KIND, 4, R, Multi, EPI, STREAM, SQRELU>(q, live, x, w, y, upper, upper_scale, eo);
+  if (ks >= 2) return launch_c<KIND, 2, R, Multi, EPI, STREAM, SQRELU>(q, live, x, w, y, upper, upper_scale, eo);
+  return launch_c<KIND, 1, R, Multi, EPI, STREAM, SQRELU>(q, live, x, w, y, upper, upper_scale, eo);
+}
+template <DenseKind KIND, int R, bool Multi = false, Epi EPI = Epi::kStoreF32, bool SQRELU = false>
+sycl::event dispatch_c_l2(sycl::queue &q, int live, const bf16 *x, const DenseWeights &w, float *y, int ks,
+                          const void *upper = nullptr, const float *upper_scale = nullptr, EpiOut eo = {}) {
+  if constexpr (!Multi && R <= 32) {
+    if (w.l2 == DenseL2::stream32)
+      return dispatch_c<KIND, R, false, EPI, true, SQRELU>(q, live, x, w, y, ks, upper, upper_scale, eo);
+  }
+  return dispatch_c<KIND, R, Multi, EPI, false, SQRELU>(q, live, x, w, y, ks, upper, upper_scale, eo);
 }
 // the 2D A loads want a 64-byte aligned base (the row pitch, 2 k bytes, is a multiple of 32)
 bool a2d_ok(const bf16 *x) { return reinterpret_cast<uintptr_t>(x) % 64 == 0; }
@@ -390,7 +410,7 @@ sycl::event dispatch_rows(sycl::queue &q, int rows, const bf16 *x, const DenseWe
 template <int M, DenseKind KIND, Epi EPI = Epi::kStoreF32>
 sycl::event dispatch_l2(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ks, EpiOut eo = {}) {
   if constexpr (M <= kStreamMaxShape) {
-    if (w.l2 == DenseL2::stream) return dispatch_rows<M, KIND, true, EPI>(q, rows, x, w, y, ks, eo);
+    if (w.l2 == DenseL2::stream || w.l2 == DenseL2::stream32) return dispatch_rows<M, KIND, true, EPI>(q, rows, x, w, y, ks, eo);
   }
   return dispatch_rows<M, KIND, false, EPI>(q, rows, x, w, y, ks, eo);
 }
@@ -561,10 +581,10 @@ sycl::event dense_gemm_epi(sycl::queue &q, int rows, const bf16 *x, const DenseW
     ks = std::max(1, std::min({ks, 32, std::max(1, w.k / kGroup)}));
     if (ks <= 16) {
       if (w.kind == DenseKind::i8)
-        return sh == 16 ? dispatch_c<DenseKind::i8, 16, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo)
-                        : dispatch_c<DenseKind::i8, 32, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo);
-      return sh == 16 ? dispatch_c<DenseKind::bf16, 16, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo)
-                      : dispatch_c<DenseKind::bf16, 32, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo);
+        return sh == 16 ? dispatch_c_l2<DenseKind::i8, 16, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo)
+                        : dispatch_c_l2<DenseKind::i8, 32, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo);
+      return sh == 16 ? dispatch_c_l2<DenseKind::bf16, 16, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo)
+                      : dispatch_c_l2<DenseKind::bf16, 32, false, EPI>(q, rows, x, w, y, ks, nullptr, nullptr, eo);
     }
   }
   if (sh == 32) {
@@ -598,44 +618,58 @@ sycl::event dense_gemm_accum(sycl::queue &q, int rows, const bf16 *x, const Dens
 
 namespace {
 template <int M, DenseKind KIND, int MC, bool STREAM>
-sycl::event dispatch_sqrelu_ks(sycl::queue &q, const bf16 *x, const DenseWeights &w, bf16 *y, int ks) {
-  if (ks >= 16) return launch<M, KIND, 16, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y);
-  if (ks >= 8) return launch<M, KIND, 8, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y);
-  if (ks >= 4) return launch<M, KIND, 4, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y);
-  if (ks >= 2) return launch<M, KIND, 2, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y);
-  return launch<M, KIND, 1, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y);
+sycl::event dispatch_sqrelu_ks(sycl::queue &q, const bf16 *x, const DenseWeights &w, bf16 *y, int ks, int live = MC) {
+  if (ks >= 16) return launch<M, KIND, 16, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y, {}, live);
+  if (ks >= 8) return launch<M, KIND, 8, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y, {}, live);
+  if (ks >= 4) return launch<M, KIND, 4, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y, {}, live);
+  if (ks >= 2) return launch<M, KIND, 2, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y, {}, live);
+  return launch<M, KIND, 1, false, MC, STREAM, true, Epi::kStoreBf16>(q, x, w, y, {}, live);
 }
 template <int M, DenseKind KIND, bool STREAM>
 sycl::event dispatch_sqrelu_rows(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, bf16 *y, int ks) {
   if constexpr (M == 4) {
-    if (rows == 1) return dispatch_sqrelu_ks<4, KIND, 1, STREAM>(q, x, w, y, ks);
-    if (rows == 2) return dispatch_sqrelu_ks<4, KIND, 2, STREAM>(q, x, w, y, ks);
-    if (rows == 3) return dispatch_sqrelu_ks<4, KIND, 3, STREAM>(q, x, w, y, ks);
+    if (rows == 1) return dispatch_sqrelu_ks<4, KIND, 1, STREAM>(q, x, w, y, ks, rows);
+    if (rows == 2) return dispatch_sqrelu_ks<4, KIND, 2, STREAM>(q, x, w, y, ks, rows);
+    if (rows == 3) return dispatch_sqrelu_ks<4, KIND, 3, STREAM>(q, x, w, y, ks, rows);
   }
   if constexpr (M == 8) {
-    if (rows == 5) return dispatch_sqrelu_ks<8, KIND, 5, STREAM>(q, x, w, y, ks);
-    if (rows == 6) return dispatch_sqrelu_ks<8, KIND, 6, STREAM>(q, x, w, y, ks);
-    if (rows == 7) return dispatch_sqrelu_ks<8, KIND, 7, STREAM>(q, x, w, y, ks);
+    if (rows == 5) return dispatch_sqrelu_ks<8, KIND, 5, STREAM>(q, x, w, y, ks, rows);
+    if (rows == 6) return dispatch_sqrelu_ks<8, KIND, 6, STREAM>(q, x, w, y, ks, rows);
+    if (rows == 7) return dispatch_sqrelu_ks<8, KIND, 7, STREAM>(q, x, w, y, ks, rows);
   }
-  return dispatch_sqrelu_ks<M, KIND, M, STREAM>(q, x, w, y, ks);
+  return dispatch_sqrelu_ks<M, KIND, M, STREAM>(q, x, w, y, ks, rows);
 }
 template <int M, DenseKind KIND>
 sycl::event dispatch_sqrelu_l2(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, bf16 *y, int ks) {
-  if (w.l2 == DenseL2::stream) return dispatch_sqrelu_rows<M, KIND, true>(q, rows, x, w, y, ks);
+  if (w.l2 == DenseL2::stream || w.l2 == DenseL2::stream32) return dispatch_sqrelu_rows<M, KIND, true>(q, rows, x, w, y, ks);
   return dispatch_sqrelu_rows<M, KIND, false>(q, rows, x, w, y, ks);
 }
 }  // namespace
 
 sycl::event dense_gemm_sqrelu_bf16(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, bf16 *y, int ksplit) {
-  if (rows < 1 || rows > kStreamMaxShape || !w.valid() || w.kind == DenseKind::i2 || (w.n % kW) != 0 || (w.k % kGroup) != 0)
-    throw std::invalid_argument("dense_gemm_sqrelu_bf16: requires 1..8 rows, bf16/i8 weights, n%16==0, k%128==0");
+  if (rows < 1 || rows > kStepRows32 || !w.valid() || w.kind == DenseKind::i2 || (w.n % kW) != 0 || (w.k % kGroup) != 0)
+    throw std::invalid_argument("dense_gemm_sqrelu_bf16: requires 1..32 rows, bf16/i8 weights, n%16==0, k%128==0");
   if (ksplit <= 0) ksplit = dense_auto_ksplit(w.n, w.k);
   ksplit = std::max(1, std::min({ksplit, 16, std::max(1, w.k / kGroup)}));
   if (rows <= 4)
     return w.kind == DenseKind::i8 ? dispatch_sqrelu_l2<4, DenseKind::i8>(q, rows, x, w, y, ksplit)
                                    : dispatch_sqrelu_l2<4, DenseKind::bf16>(q, rows, x, w, y, ksplit);
-  return w.kind == DenseKind::i8 ? dispatch_sqrelu_l2<8, DenseKind::i8>(q, rows, x, w, y, ksplit)
-                                 : dispatch_sqrelu_l2<8, DenseKind::bf16>(q, rows, x, w, y, ksplit);
+  if (rows <= 8)
+    return w.kind == DenseKind::i8 ? dispatch_sqrelu_l2<8, DenseKind::i8>(q, rows, x, w, y, ksplit)
+                                   : dispatch_sqrelu_l2<8, DenseKind::bf16>(q, rows, x, w, y, ksplit);
+  const int sh = row_shape(rows);
+  if (a2d_ok(x)) {
+    if (w.kind == DenseKind::i8)
+      return sh == 16 ? dispatch_c_l2<DenseKind::i8, 16, false, Epi::kStoreBf16, true>(q, rows, x, w, reinterpret_cast<float *>(y), ksplit)
+                      : dispatch_c_l2<DenseKind::i8, 32, false, Epi::kStoreBf16, true>(q, rows, x, w, reinterpret_cast<float *>(y), ksplit);
+    return sh == 16 ? dispatch_c_l2<DenseKind::bf16, 16, false, Epi::kStoreBf16, true>(q, rows, x, w, reinterpret_cast<float *>(y), ksplit)
+                    : dispatch_c_l2<DenseKind::bf16, 32, false, Epi::kStoreBf16, true>(q, rows, x, w, reinterpret_cast<float *>(y), ksplit);
+  }
+  if (sh == 16)
+    return w.kind == DenseKind::i8 ? dispatch_sqrelu_ks<16, DenseKind::i8, 16, false>(q, x, w, y, ksplit, rows)
+                                   : dispatch_sqrelu_ks<16, DenseKind::bf16, 16, false>(q, x, w, y, ksplit, rows);
+  return w.kind == DenseKind::i8 ? dispatch_sqrelu_ks<32, DenseKind::i8, 32, false>(q, x, w, y, ksplit, rows)
+                                 : dispatch_sqrelu_ks<32, DenseKind::bf16, 32, false>(q, x, w, y, ksplit, rows);
 }
 
 sycl::event dense_gemm_rq(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, const RotQuantJob &rq, int ksplit) {
