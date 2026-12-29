@@ -5,11 +5,96 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace xenithium::arch::nemochonk {
 
 inline constexpr int kMaxMultiVerifyRows = kGpuSampleMaxRows; // 16 rows (GpuSampler + GDP tape + DFlash + k_ep_call16)
+inline constexpr int kDsaTopK = 2048;
+
+// Exact boolean env-var parser matching TpModel::env_flag (unset/empty -> def_val, "1" -> true, else -> false).
+inline bool parse_env_flag(const char *val, bool def_val) {
+  if (!val || !*val)
+    return def_val;
+  return std::string_view(val) == "1";
+}
+
+// Per-position DSA sparse indexer bucket (0 for dense pos < 2048, else power-of-2 in [4096, ctx] covering pos + 8).
+inline int idx_bucket_for_pos(int pos, int ctx) {
+  if (pos < kDsaTopK)
+    return 0;
+  int b = 4096;
+  while (b < pos + 8 && b < ctx)
+    b *= 2;
+  return std::min(b, ctx);
+}
+
+// Lossless 4-bit code for idx_bucket_for_pos (0 = dense, 1..10 = 4096 << (code - 1) clamped to ctx).
+inline uint8_t idx_bucket_code_for_pos(int pos, int ctx) {
+  if (pos < kDsaTopK)
+    return 0;
+  uint8_t code = 1;
+  int b = 4096;
+  while (b < pos + 8 && b < ctx && code < 15) {
+    b *= 2;
+    ++code;
+  }
+  return code;
+}
+
+inline int idx_bucket_from_code(uint8_t code, int ctx) {
+  if (code == 0)
+    return 0;
+  const int64_t b = int64_t(4096) << (code - 1);
+  return static_cast<int>(std::min<int64_t>(b, ctx));
+}
+
+// Pack per-segment DSA indexer bucket codes for up to 16 segments into one uint64_t (4 bits/segment).
+// Each sparse segment k (seg_pos[k] >= kDsaTopK) gets its OWN bucket from seg_pos[k] + seg_rows[k] - 1,
+// avoiding launching 128K-sized grids for short slots sharing a batch with a long slot.
+inline uint64_t pack_seg_buckets_sig(const int *seg_pos, const int *seg_rows, int n_segs, int ctx) {
+  uint64_t sig = 0;
+  const int n = std::clamp(n_segs, 0, kMaxSlots);
+  for (int k = 0; k < n; ++k) {
+    const int p0 = seg_pos[k];
+    const int sr = std::max(1, seg_rows[k]);
+    const uint8_t code = (p0 >= kDsaTopK) ? idx_bucket_code_for_pos(p0 + sr - 1, ctx) : 0u;
+    sig |= (static_cast<uint64_t>(code & 0xFu) << (k * 4));
+  }
+  return sig;
+}
+
+inline int unpack_seg_bucket(uint64_t sig, int sg, int ctx) {
+  if (sg < 0 || sg >= kMaxSlots)
+    return 0;
+  const uint8_t code = static_cast<uint8_t>((sig >> (sg * 4)) & 0xFu);
+  return idx_bucket_from_code(code, ctx);
+}
+
+// Safe split-K selection for batched multi-slot 128-GRF DSA decode attention (always clamped to [1, max_splits]).
+inline int multi_dsa_nsplit(int rows, bool any_sparse, bool all_single_seg, int env_nsplit, int max_splits = 16) {
+  if (max_splits <= 1 || all_single_seg)
+    return 1;
+  if (env_nsplit > 0)
+    return std::clamp(env_nsplit, 1, max_splits);
+  const int def_ns = (rows >= 8) ? 8 : (any_sparse ? 16 : 8);
+  return std::clamp(def_ns, 1, max_splits);
+}
+
+// Multi-slot GDP verify tape write predicate: skips the final row j == sr - 1 (-50% tape writes at sr == 2).
+// Accept either keeps all sr rows (live slot state is already post-(sr-1)) or rolls back to j = accepted_n - 1 < sr - 1.
+inline constexpr bool gdp_verify_writes_tape_row(int j, int sr) {
+  return j >= 0 && (j + 1) < sr;
+}
+
+// Multi-slot GDP rollback tape row for segment starting at row r0 with sr rows and accepted_n in [1, sr].
+// Returns -1 when no rollback is needed (accepted_n >= sr), else r0 + (accepted_n - 1).
+inline constexpr int gdp_rollback_tape_row(int r0, int sr, int accepted_n) {
+  if (accepted_n >= sr || accepted_n < 1)
+    return -1;
+  return r0 + (accepted_n - 1);
+}
 
 // Adaptive per-slot draft depth for concurrent multi-slot speculative decoding (#72).
 // - C == 1: untouched at base_depth (preserves single-slot SYCL graph fast path).

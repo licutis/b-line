@@ -138,6 +138,7 @@ target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_D
 if(XENITHIUM_NEMOCHONK)
   xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text xenithium_serve)
   xenithium_test(nemochonk-kv-pool)  # the shared KV pool's bookkeeping against a plain model of the memory
+  xenithium_test(nemochonk-proto1-host LIBS xenithium_serve Threads::Threads)
   xenithium_test(inkling2-iq-host LIBS ${CMAKE_DL_LIBS})
   target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
   xenithium_test(nemochonk-gdp GPU LIBS xenithium_arch xenithium_model xenithium_pack)

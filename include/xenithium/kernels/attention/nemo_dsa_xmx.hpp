@@ -52,7 +52,49 @@ void attend_i4_s8_decode_128(sycl::queue &q, const float *query, KvView kv, cons
 
 void index_scores_fp8_dec_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
                               uint32_t *ranks, const int32_t *pos_d, int pos_imm, int bucket_max, int rows,
-                              int stride, const uint32_t *tree_mask_d = nullptr, int row_off = 0);
+                              int stride, const uint32_t *tree_mask_d = nullptr, int row_off = 0,
+                              uint32_t *block_max = nullptr, int bm_stride = 0);
+
+// Batched multi-slot descriptors (<= 304 bytes, well below Level Zero kernel argument limit).
+struct MultiIdxMeta {
+  size_t base_off[16];
+  int32_t seg_p0[16];
+  int32_t seg_kb_end[16];
+  uint8_t seg_row0[16];
+  uint8_t seg_rows[16];
+  uint32_t row_sparse_mask;
+  int n_segs;
+};
+
+struct MultiSelMeta {
+  int32_t seg_p0[16];
+  uint8_t row_seg[16];
+  uint8_t row_off[16];
+  uint32_t row_sparse_mask;
+};
+
+struct MultiAttendMeta {
+  size_t base_off[16];
+  int32_t seg_p0[16];
+  uint8_t row_seg[16];
+  uint8_t row_off[16];
+  uint32_t row_sparse_mask;
+};
+
+void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
+                                uint32_t *ranks, uint32_t *block_max, const int32_t *pos_d, MultiIdxMeta meta,
+                                int stride, int bm_stride);
+
+void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
+                                const int32_t *pos_d, MultiSelMeta meta, int rows, int stride, int bm_stride);
+
+void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
+                              const int32_t *pos_d, MultiAttendMeta meta, int lh, int rows, int nsplit,
+                              float *partials, bf16 *result_bf16);
+
+void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
+                            const int32_t *pos_d, MultiAttendMeta meta, int lh, int rows, int nsplit,
+                            float *partials, bf16 *result_bf16);
 
 void index_scores_fp8_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
                           uint32_t *ranks, uint32_t *block_max, int pos_imm, int rows, int stride, int bm_stride);
