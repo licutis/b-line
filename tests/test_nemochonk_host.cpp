@@ -399,7 +399,7 @@ static void check_issue72_options_and_multislot() {
 // with ZERO host logits() fallback.
 struct NemoWideGpuSampleModel final : public core::StepModel {
   static constexpr int kVocab = 64;
-  static constexpr int kDepth = arch::nemochonk::kGpuSampleMaxRows - 1;  // 15 -> 16 verify rows
+  static constexpr int kDepth = arch::nemochonk::kMaxSingleVerifyRows - 1;  // 15 -> 16 verify rows
   std::vector<int32_t> hist;
   std::vector<int32_t> verify_inputs;
   std::vector<int32_t> last_picks;
@@ -476,7 +476,8 @@ struct NemoWideGpuSampleModel final : public core::StepModel {
 };
 
 static void check_dblaze_16row_gpusample() {
-  static_assert(arch::nemochonk::kGpuSampleMaxRows == 16, "kGpuSampleMaxRows must be 16");
+  static_assert(arch::nemochonk::kMaxSingleVerifyRows == 16, "kMaxSingleVerifyRows must be 16");
+  static_assert(arch::nemochonk::kGpuSampleMaxRows == 32, "kGpuSampleMaxRows must be 32 (Proto 3)");
   static_assert(arch::nemochonk::kGpuSampleMaxRows >= arch::nemochonk::kMaxSlots, "must cover all slots");
 
   // Check resolve_dflash_depth for --drafter-depth and --drafter-tree-wide (11..15 and clamp above 15).
@@ -673,26 +674,29 @@ static void check_issue72_shared_multislot_drafting() {
   using arch::nemochonk::pack_slot_rows_sig;
   using arch::nemochonk::plan_dflash_chunks;
 
-  // Adaptive per-slot depth across C=1..8 for DBlaze-2 (depth=5) and MTP-3 (depth=3)
-  check(multi_slot_draft_depth(5, 1, 8) == 5, "C=1 untouched at d=5");
-  check(multi_slot_draft_depth(5, 2, 8) == 5, "C=2 -> d=5 (12 rows <= 16)");
-  check(multi_slot_draft_depth(5, 3, 8) == 4, "C=3 -> d=4 (15 rows <= 16)");
-  check(multi_slot_draft_depth(5, 4, 8) == 3, "C=4 -> d=3 (16 rows <= 16)");
-  check(multi_slot_draft_depth(5, 5, 8) == 2, "C=5 -> d=2 (15 rows <= 16)");
-  check(multi_slot_draft_depth(5, 6, 8) == 1, "C=6 -> d=1 (12 rows <= 16)");
-  check(multi_slot_draft_depth(5, 7, 8) == 1, "C=7 -> d=1 (14 rows <= 16)");
-  check(multi_slot_draft_depth(5, 8, 8) == 1, "C=8 -> d=1 (16 rows <= 16)");
-  check(multi_slot_draft_depth(5, 9, 8) == 0, "C>slots -> 0");
-  check(multi_slot_draft_depth(15, 2, 4) == 7, "C=2 high base_d capped to 7 (16 rows)");
-  check(multi_slot_draft_depth(3, 4, 4) == 3, "MTP-3 C=4 -> d=3 (16 rows)");
+  // Adaptive per-slot depth across C=1..8 at explicit 16-row cap (DBlaze-2 depth=5 and MTP-3 depth=3)
+  check(multi_slot_draft_depth(5, 1, 8, 16) == 5, "C=1 untouched at d=5");
+  check(multi_slot_draft_depth(5, 2, 8, 16) == 5, "C=2 -> d=5 (12 rows <= 16)");
+  check(multi_slot_draft_depth(5, 3, 8, 16) == 4, "C=3 -> d=4 (15 rows <= 16)");
+  check(multi_slot_draft_depth(5, 4, 8, 16) == 3, "C=4 -> d=3 (16 rows <= 16)");
+  check(multi_slot_draft_depth(5, 5, 8, 16) == 2, "C=5 -> d=2 (15 rows <= 16)");
+  check(multi_slot_draft_depth(5, 6, 8, 16) == 1, "C=6 -> d=1 (12 rows <= 16)");
+  check(multi_slot_draft_depth(5, 7, 8, 16) == 1, "C=7 -> d=1 (14 rows <= 16)");
+  check(multi_slot_draft_depth(5, 8, 8, 16) == 1, "C=8 -> d=1 (16 rows <= 16)");
+  check(multi_slot_draft_depth(5, 9, 8, 16) == 0, "C>slots -> 0");
+  check(multi_slot_draft_depth(15, 2, 4, 16) == 7, "C=2 high base_d capped to 7 (16 rows)");
+  check(multi_slot_draft_depth(3, 4, 4, 16) == 3, "MTP-3 C=4 -> d=3 (16 rows)");
+  // Proto 3 default 32-row cap: C=8 -> d=3 (32 rows), C=16 -> d=1 (32 rows)
+  check(multi_slot_draft_depth(5, 8, 8) == 3, "C=8 default 32-row cap -> d=3 (32 rows)");
+  check(multi_slot_draft_depth(5, 16, 16) == 1, "C=16 default 32-row cap -> d=1 (32 rows)");
   // A/B fallback toggle (multi_row_cap=0 forces plain for C>1, keeps C=1 intact)
   check(multi_slot_draft_depth(5, 1, 4, 0) == 5, "cap=0 keeps C=1");
   check(multi_slot_draft_depth(5, 2, 4, 0) == 0, "cap=0 disables C=2");
 
-  // Every valid C=2..8 strictly obeys C * (1 + d) <= 16
+  // Every valid C=2..16 strictly obeys C * (1 + d) <= kMaxMultiVerifyRows (32)
   for (int base_d : {1, 3, 5, 7, 15}) {
-    for (int c = 2; c <= 8; ++c) {
-      const int d = multi_slot_draft_depth(base_d, c, 8);
+    for (int c = 2; c <= 16; ++c) {
+      const int d = multi_slot_draft_depth(base_d, c, 16);
       check(c * (1 + d) <= kMaxMultiVerifyRows, "row budget invariant");
     }
   }
@@ -722,14 +726,17 @@ static void check_issue72_shared_multislot_drafting() {
     }
   }
 
-  // DFlash chunk planner: asymmetric high keep splits cleanly so cn * ctx_rows <= 16
+  // DFlash chunk planner: asymmetric high keep splits cleanly at explicit row_cap=16 (and fits 1 chunk at cap=32)
   {
     const std::vector<int> grp = {0, 1};
     const std::vector<int> p0 = {50, 60};
     const std::vector<int> keep = {10, 2};
-    const auto chunks = plan_dflash_chunks(grp, p0, keep, /*block_rows=*/4, /*ctx=*/16384);
-    check(chunks.size() == 2 && chunks[0].ctx_rows == 10 && chunks[1].ctx_rows == 2,
-          "asymmetric keep > 8 splits into 2 chunks");
+    const auto chunks16 = plan_dflash_chunks(grp, p0, keep, /*block_rows=*/4, /*ctx=*/16384, /*row_cap=*/16);
+    check(chunks16.size() == 2 && chunks16[0].ctx_rows == 10 && chunks16[1].ctx_rows == 2,
+          "asymmetric keep > 8 splits into 2 chunks at cap=16");
+    const auto chunks32 = plan_dflash_chunks(grp, p0, keep, /*block_rows=*/4, /*ctx=*/16384, /*row_cap=*/32);
+    check(chunks32.size() == 1 && chunks32[0].seg_idx.size() == 2 && chunks32[0].ctx_rows == 10,
+          "asymmetric keep fits in 1 chunk at cap=32");
   }
 
   // Lossless 136-bit multi-slot graph key signature bijection checks (16 slots)

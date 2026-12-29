@@ -1524,15 +1524,17 @@ void index_scores_fp8_dec_128(sycl::queue &q, const float *query, const uint8_t 
       });
 }
 
-// Batched Multi-Slot 128-GRF ESIMD XMX FP8 Indexer (up to 16 segments, 16 total rows, per-segment idx_bucket & slab base_off).
+// Batched Multi-Slot 128-GRF ESIMD XMX FP8 Indexer (up to 16 segments, 32 total rows, <=16 rows/seg).
+// 100% slot-ID-agnostic & Option-2B-slab-compaction-immune: reads slot_base_tok_d, pos_d, row_sparse_mask_d live on device.
 void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
-                                uint32_t *ranks, uint32_t *block_max, const int32_t *pos_d, MultiIdxMeta meta,
+                                uint32_t *ranks, uint32_t *block_max, const uint64_t *slot_base_tok_d,
+                                const int32_t *pos_d, const uint32_t *row_sparse_mask_d, MultiIdxGrid grid,
                                 int stride, int bm_stride) {
-  if (meta.n_segs <= 0 || meta.n_segs > 16 || meta.row_sparse_mask == 0u)
+  if (grid.n_segs <= 0 || grid.n_segs > 16 || !slot_base_tok_d || !pos_d || !row_sparse_mask_d)
     return;
   constexpr int kKBlock = 256;
   constexpr int kThreads = 8;
-  const int total_kb = meta.seg_kb_end[meta.n_segs - 1];
+  const int total_kb = grid.seg_kb_end[grid.n_segs - 1];
   if (total_kb <= 0)
     return;
 
@@ -1547,28 +1549,34 @@ void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_
         const int tid = static_cast<int>(it.get_local_id(0));
         int sg = 0;
         int kb_prev = 0;
-        for (int s = 0; s < meta.n_segs; ++s) {
-          if (wg < meta.seg_kb_end[s]) {
+        int r0_seg = 0;
+        int sr = 0;
+        bool found = false;
+#pragma unroll
+        for (int s = 0; s < 16; ++s) {
+          const int end_s = grid.seg_kb_end[s];
+          if (!found && s < grid.n_segs && wg < end_s) {
             sg = s;
-            break;
+            r0_seg = static_cast<int>(grid.seg_row0[s]);
+            sr = static_cast<int>(grid.seg_rows[s]);
+            found = true;
+          } else if (!found) {
+            kb_prev = end_s;
           }
-          kb_prev = meta.seg_kb_end[s];
         }
         const int kb_id = wg - kb_prev;
-        const int r0_seg = static_cast<int>(meta.seg_row0[sg]);
-        const int sr = static_cast<int>(meta.seg_rows[sg]);
-        const int pos = pos_d ? pos_d[sg] : meta.seg_p0[sg];
+        const int pos = pos_d[sg];
         const int max_tok = pos + sr;
         const int t_blk = kb_id * kKBlock;
-        if (sr <= 0 || t_blk >= max_tok)
+        if (!found || sr <= 0 || sr > 16 || r0_seg >= 32 || t_blk >= max_tok)
           return;
 
-        const uint8_t *keys_seg = keys + meta.base_off[sg] * kIdxDim;
+        const uint8_t *keys_seg = keys + static_cast<size_t>(slot_base_tok_d[sg]) * kIdxDim;
         const float *query_seg = query + static_cast<size_t>(r0_seg) * kIdxHeads * kIdxDim;
         const float *weights_seg = weights + static_cast<size_t>(r0_seg) * kIdxHeads;
         uint32_t *ranks_seg = ranks + static_cast<size_t>(r0_seg) * stride;
         uint32_t *bm_seg = block_max ? (block_max + static_cast<size_t>(r0_seg) * bm_stride) : nullptr;
-        const uint32_t seg_sparse_bits = meta.row_sparse_mask >> r0_seg;
+        const uint32_t seg_sparse_bits = (*row_sparse_mask_d) >> r0_seg;
 
         const int r0 = tid;
         const int r1 = tid + 8;
@@ -1671,10 +1679,11 @@ void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_
       });
 }
 
-// Batched Multi-Slot 128-GRF Exact Block-Max Top-2048 Token Selector (graph-safe via pos_d[sg]).
+// Batched Multi-Slot 128-GRF Exact Block-Max Top-2048 Token Selector (up to 32 rows, slot-ID-agnostic via device desc).
 void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
-                                const int32_t *pos_d, MultiSelMeta meta, int rows, int stride, int bm_stride) {
-  if (rows <= 0 || rows > 16 || meta.row_sparse_mask == 0u)
+                                const int32_t *pos_d, const uint8_t *row_seg_d, const uint8_t *row_off_d,
+                                const uint32_t *row_sparse_mask_d, int rows, int stride, int bm_stride) {
+  if (rows <= 0 || rows > 32 || !pos_d || !row_seg_d || !row_off_d || !row_sparse_mask_d)
     return;
   namespace tk = xenithium::kernels::topk;
   constexpr int kMaxSurv = 4096;
@@ -1685,14 +1694,14 @@ void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uin
     h.parallel_for<NemoSelectBmMulti128K>(
         sycl::nd_range<1>(static_cast<size_t>(rows) * tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
           const int r = static_cast<int>(it.get_group_linear_id());
-          if (((meta.row_sparse_mask >> r) & 1u) == 0u)
+          if ((((*row_sparse_mask_d) >> r) & 1u) == 0u)
             return;
           const auto grp = it.get_group();
           const int li = static_cast<int>(it.get_local_id(0));
           const int L = tk::kSelItems;
-          const int sg = static_cast<int>(meta.row_seg[r]);
-          const int j = static_cast<int>(meta.row_off[r]);
-          const int pos = pos_d ? pos_d[sg] : meta.seg_p0[sg];
+          const int sg = static_cast<int>(row_seg_d[r]);
+          const int j = static_cast<int>(row_off_d[r]);
+          const int pos = pos_d[sg];
           const int count = pos + j + 1;
           int32_t *dst = selected + static_cast<size_t>(r) * (kDsaTop + 1);
           const uint32_t *row_ranks = ranks + static_cast<size_t>(r) * stride;
@@ -1793,11 +1802,13 @@ void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uin
   });
 }
 
-// Batched Multi-Slot 128-GRF Zero-Spill Graph-Safe BF16-DPAS Decode Attention for rotated INT4 KV.
+// Batched Multi-Slot 128-GRF Zero-Spill Graph-Safe BF16-DPAS Decode Attention for rotated INT4 KV (up to 32 rows).
 void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
-                              const int32_t *pos_d, MultiAttendMeta meta, int lh, int rows, int nsplit,
-                              float *partials, bf16 *result_bf16) {
-  if (rows <= 0 || rows > 16 || lh <= 0 || nsplit <= 0)
+                              const uint64_t *slot_base_tok_d, const int32_t *pos_d, const uint8_t *row_seg_d,
+                              const uint8_t *row_off_d, const uint32_t *row_sparse_mask_d, int lh, int rows,
+                              int nsplit, float *partials, bf16 *result_bf16) {
+  if (rows <= 0 || rows > 32 || lh <= 0 || nsplit <= 0 || !slot_base_tok_d || !pos_d || !row_seg_d || !row_off_d ||
+      !row_sparse_mask_d)
     return;
   constexpr int kNW = 4;
   constexpr int kDPT = kDsaDim / kNW;
@@ -1824,11 +1835,11 @@ void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, con
         const int d0 = w * kDPT;
         const size_t w_byte = static_cast<size_t>(w) * 32u;
 
-        const int sg = static_cast<int>(meta.row_seg[row]);
-        const int j = static_cast<int>(meta.row_off[row]);
-        const size_t base_off = meta.base_off[sg];
-        const bool is_sparse = ((meta.row_sparse_mask >> row) & 1u) != 0u;
-        const int pos = pos_d ? pos_d[sg] : meta.seg_p0[sg];
+        const int sg = static_cast<int>(row_seg_d[row]);
+        const int j = static_cast<int>(row_off_d[row]);
+        const size_t base_off = static_cast<size_t>(slot_base_tok_d[sg]);
+        const bool is_sparse = (((*row_sparse_mask_d) >> row) & 1u) != 0u;
+        const int pos = pos_d[sg];
         const int count = is_sparse ? kDsaTop : (pos + j + 1);
         const int tiles_total = (count + 31) / 32;
         const int tile_beg = (sp * tiles_total) / nsplit;
@@ -2057,11 +2068,13 @@ void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, con
       });
 }
 
-// Batched Multi-Slot 128-GRF Zero-Spill Graph-Safe s8x8-DPAS Decode Attention for rotated INT4 KV.
+// Batched Multi-Slot 128-GRF Zero-Spill Graph-Safe s8x8-DPAS Decode Attention for rotated INT4 KV (up to 32 rows).
 void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
-                            const int32_t *pos_d, MultiAttendMeta meta, int lh, int rows, int nsplit,
-                            float *partials, bf16 *result_bf16) {
-  if (rows <= 0 || rows > 16 || lh <= 0 || nsplit <= 0)
+                            const uint64_t *slot_base_tok_d, const int32_t *pos_d, const uint8_t *row_seg_d,
+                            const uint8_t *row_off_d, const uint32_t *row_sparse_mask_d, int lh, int rows,
+                            int nsplit, float *partials, bf16 *result_bf16) {
+  if (rows <= 0 || rows > 32 || lh <= 0 || nsplit <= 0 || !slot_base_tok_d || !pos_d || !row_seg_d || !row_off_d ||
+      !row_sparse_mask_d)
     return;
   constexpr int kNW = 4;
   constexpr int kDPT = kDsaDim / kNW;
@@ -2088,11 +2101,11 @@ void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const
         const int d0 = w * kDPT;
         const size_t w_byte = static_cast<size_t>(w) * 32u;
 
-        const int sg = static_cast<int>(meta.row_seg[row]);
-        const int j = static_cast<int>(meta.row_off[row]);
-        const size_t base_off = meta.base_off[sg];
-        const bool is_sparse = ((meta.row_sparse_mask >> row) & 1u) != 0u;
-        const int pos = pos_d ? pos_d[sg] : meta.seg_p0[sg];
+        const int sg = static_cast<int>(row_seg_d[row]);
+        const int j = static_cast<int>(row_off_d[row]);
+        const size_t base_off = static_cast<size_t>(slot_base_tok_d[sg]);
+        const bool is_sparse = (((*row_sparse_mask_d) >> row) & 1u) != 0u;
+        const int pos = pos_d[sg];
         const int count = is_sparse ? kDsaTop : (pos + j + 1);
         const int tiles_total = (count + 31) / 32;
         const int tile_beg = (sp * tiles_total) / nsplit;

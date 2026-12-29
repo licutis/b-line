@@ -80,7 +80,7 @@ inline double resolve_dflash_cut(const serve::Options &o) {
 }
 
 // Resolve DBlaze-2 draft depth from --drafter-depth / --drafter-tree-wide, clamped to [1, kMaxSingleVerifyRows - 1]
-// so 1 + depth <= 16 fits DBlaze-2 block_size=16 and single-slot tree verify.
+// so single-slot 1 + depth <= 16 matches DBlaze-2's block_size=16 with zero CPU fallback.
 inline int resolve_dflash_depth(const serve::Options &o) {
   constexpr int kMaxDraftDepth = kMaxSingleVerifyRows - 1; // 15 drafts -> 16 verify rows
   if (o.drafter_depth > 0)

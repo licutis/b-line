@@ -4,14 +4,91 @@
 
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <algorithm>
+#include <array>
+#include <compare>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
 #include <vector>
 
 namespace xenithium::arch::nemochonk {
 
-inline constexpr int kMaxMultiVerifyRows = kGpuSampleMaxRows; // 16 rows (GpuSampler + GDP tape + DFlash + k_ep_call16)
+inline constexpr int kMaxMultiVerifyRows = kGpuSampleMaxRows; // 32 rows (TpGpuSampler + GDP tape + DFlash + small-MoE)
 inline constexpr int kDsaTopK = 2048;
+
+// Prototype 3 (llm-yyi.3): Slot-ID-agnostic & Option-2B-slab-agnostic per-replay descriptor for multi_graphs_
+// (both step() n_seqs>=2 and verify()). Uploaded from host-pinned memory into S.multi_desc_d on every replay.
+// Every field is naturally aligned with zero implicit compiler padding (exact 8 x 64 B = 512 B).
+struct alignas(64) TpMultiStepDesc {
+  uint64_t slot_base_tok[kMaxSlots];         // [0..127]   Option 2B slab base token offset per segment sg
+  int32_t seg_slot[kMaxSlots];               // [128..191] slot ID in [0, num_slots) per segment sg
+  int32_t pos[kMaxSlots];                    // [192..255] live starting KV position p0 per segment sg
+  int32_t idx_bucket[kMaxSlots];             // [256..319] per-segment sparse index token ceiling (0 if dense)
+  uint8_t row_slot[kMaxMultiVerifyRows];     // [320..351] slot ID per flat row r in [0, count)
+  uint8_t seg_row0[kMaxSlots];               // [352..367] first flat row of segment sg
+  uint8_t seg_rows[kMaxSlots];               // [368..383] live rows in segment sg
+  uint8_t row_seg[kMaxMultiVerifyRows];      // [384..415] owning segment sg per flat row r in [0, count)
+  uint8_t row_off[kMaxMultiVerifyRows];      // [416..447] local offset j = r - seg_row0[sg] per flat row r
+  uint32_t row_sparse_mask;                  // [448..451] bit r in [0..31] == 1 iff flat row r is sparse
+  uint16_t sparse_mask;                      // [452..453] bit sg in [0..15] == 1 iff segment sg is sparse
+  uint8_t n_segs;                            // [454]      number of active segments in [2, 16]
+  uint8_t count;                             // [455]      total flat rows in [2, 32]
+  uint32_t _pad[14];                         // [456..511] pad to exact 8 x 64 B cache lines
+};
+static_assert(sizeof(TpMultiStepDesc) == 512, "TpMultiStepDesc exact 8-cache-line layout");
+static_assert(sizeof(TpMultiStepDesc) <= 512, "TpMultiStepDesc <= 512 B budget");
+static_assert(alignof(TpMultiStepDesc) == 64, "TpMultiStepDesc 64-byte aligned");
+static_assert(offsetof(TpMultiStepDesc, slot_base_tok) == 0);
+static_assert(offsetof(TpMultiStepDesc, seg_slot) == 128);
+static_assert(offsetof(TpMultiStepDesc, pos) == 192);
+static_assert(offsetof(TpMultiStepDesc, idx_bucket) == 256);
+static_assert(offsetof(TpMultiStepDesc, row_slot) == 320);
+static_assert(offsetof(TpMultiStepDesc, seg_row0) == 352);
+static_assert(offsetof(TpMultiStepDesc, seg_rows) == 368);
+static_assert(offsetof(TpMultiStepDesc, row_seg) == 384);
+static_assert(offsetof(TpMultiStepDesc, row_off) == 416);
+static_assert(offsetof(TpMultiStepDesc, row_sparse_mask) == 448);
+static_assert(offsetof(TpMultiStepDesc, sparse_mask) == 452);
+
+// Slot-ID-agnostic segment shape key for multi_graphs_ (encodes ONLY segment count + per-segment row counts).
+struct SegRowsProfile {
+  std::array<uint8_t, kMaxSlots> seg_rows{};
+  uint8_t n_segs = 0;
+
+  bool operator==(const SegRowsProfile &) const = default;
+  auto operator<=>(const SegRowsProfile &) const = default;
+};
+
+inline SegRowsProfile make_seg_rows_profile(const int *seg_rows, int n_segs) {
+  SegRowsProfile p{};
+  const int n = std::clamp(n_segs, 0, kMaxSlots);
+  p.n_segs = static_cast<uint8_t>(n);
+  for (int k = 0; k < n; ++k)
+    p.seg_rows[static_cast<size_t>(k)] = static_cast<uint8_t>(std::clamp(seg_rows[k], 0, 255));
+  return p;
+}
+
+inline uint8_t make_multi_graph_flags(bool graft_on, bool need_tape, uint32_t parity) {
+  return static_cast<uint8_t>((graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity & 1u));
+}
+
+inline int parse_env_int_clamped(const char *val, int def_val, int lo, int hi) {
+  if (!val || !*val)
+    return def_val;
+  return std::clamp(std::atoi(val), lo, hi);
+}
+
+// Single-entry LRU victim selection for multi_graphs_ (returns iterator to oldest entry).
+template <class Map>
+inline typename Map::iterator find_lru_victim(Map &cache) {
+  auto victim = cache.begin();
+  for (auto it = cache.begin(); it != cache.end(); ++it) {
+    if (it->second.used < victim->second.used)
+      victim = it;
+  }
+  return victim;
+}
 
 // Exact boolean env-var parser matching TpModel::env_flag (unset/empty -> def_val, "1" -> true, else -> false).
 inline bool parse_env_flag(const char *val, bool def_val) {

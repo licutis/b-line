@@ -371,7 +371,7 @@ sycl::event dispatch_c(sycl::queue &q, int live, const bf16 *x, const DenseWeigh
 template <DenseKind KIND, int R, bool Multi = false, Epi EPI = Epi::kStoreF32, bool SQRELU = false>
 sycl::event dispatch_c_l2(sycl::queue &q, int live, const bf16 *x, const DenseWeights &w, float *y, int ks,
                           const void *upper = nullptr, const float *upper_scale = nullptr, EpiOut eo = {}) {
-  if constexpr (!Multi && R <= 32) {
+  if constexpr (!Multi && R <= 32 && (EPI == Epi::kStoreF32 || SQRELU)) {
     if (w.l2 == DenseL2::stream32)
       return dispatch_c<KIND, R, false, EPI, true, SQRELU>(q, live, x, w, y, ks, upper, upper_scale, eo);
   }
