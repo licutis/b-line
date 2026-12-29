@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
@@ -53,8 +54,8 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
 // ksplit: work-items per stream sharing the k calls (1, 2 or 4; 0 = the default).
 sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const hc_bf16 *xn,
                       hc_bf16 *out, int ksplit = 0);
-// hc_combine_norm_fast with a pending two-card or four-card decode mailbox sum (comm/wire.hpp PairWire, non-owner,
-// non-i8): one launch exchanges the cards' partials over the pair or quad wire (pair_reduce's exact fp32 or bf16 bits,
+// hc_combine_norm_fast with a pending two-card or four-card decode mailbox sum (comm/wire.hpp PairWire, non-owner):
+// one launch exchanges the cards' partials over the pair or quad wire (pair_reduce's exact fp32, bf16, or i8 bits,
 // respecting spin_backoff and hybrid intra-RC hop1_inbox), writes them to `out`, and combines + norms the streams from
 // SLM. Saves the separate pair_reduce launch and the global VRAM round-trip of `out`.
 // TP2: hidden 2048 or 2560, rows 1..kPairNormMaxRowsTp2 (32). TP4: hidden 2560, rows 1..kPairNormMaxRowsTp4 (16).
@@ -63,7 +64,7 @@ inline constexpr int kPairNormMaxRowsTp2 = 32;
 inline constexpr int hc_pair_norm_max_rows(int cards) { return cards == kWireCardsMax ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2; }
 struct HcPairSum {
   const float *part = nullptr;     // [rows][hidden] this card's fp32 partial
-  const PairWire *wire = nullptr;  // plain two-card or four-card quad wire (fp32 or bf16, !i8, !owner.on())
+  const PairWire *wire = nullptr;  // plain two-card or four-card quad wire (fp32, bf16, or i8; !owner.on())
   int parity = 0;                  // wire parity (0 or 1)
   hc_bf16 *out = nullptr;          // [rows][hidden] destination of the summed bf16 rows
 };

@@ -368,7 +368,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.pw.error = static_cast<uint32_t *>(dev(64));
     K.pw.bf16 = opt.decode_wire_bf16 && nc_ > 1;  // --decode-wire bf16 (all cards alike)
     K.pw.i8 = opt.decode_wire_i8 && !K.pw.bf16 && nc_ > 1;  // XEN_QWEN4_WIRE_I8 (72 B / 64 cols)
-    K.pw.spin_backoff = fab.spin_backoff();
+    const uint32_t wire_sb = k::wire_spin_backoff(fab.spin_backoff(), fab.all_direct_peer(), std::getenv("XEN_WIRE_LOCAL_SLOTS"));
+    K.pw.spin_backoff = wire_sb;
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
     const auto msh = ms_.shape_of(c);
@@ -395,7 +396,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.mw.error = static_cast<uint32_t *>(dev(64));
     K.mw.bf16 = nc_ > 1 && (opt.decode_moe_wire_bf16 || parse_dec_flag("XEN_MOE_WIRE_BF16", std::getenv("XEN_MOE_WIRE_BF16")));
     K.mw.i8 = nc_ > 1 && opt.decode_moe_wire_i8 && !K.mw.bf16;  // XEN_QWEN4_WIRE_I8 (72 B / 64 cols)
-    K.mw.spin_backoff = fab.spin_backoff();
+    K.mw.spin_backoff = wire_sb;
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
     K.gsc.core = static_cast<bf16 *>(dev(R8 * gsh.val_w() * 2));
@@ -1017,6 +1018,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     dop.slots = opt.slots;
     dop.rows = step_cap_;  // the step's rows (its features are the drafter's context); a pass holds kPassRows of them
     dop.prefill_rows = opt.prefill_chunk;
+    dop.local_poll = k::wire_local_slots_enabled(fab.all_direct_peer(), std::getenv("XEN_WIRE_LOCAL_SLOTS"));
     dop.profile = opt.dflash_profile;
     dop.ctx_defer = opt.dflash_ctx_defer;
     dop.conf_cut = opt.dflash_conf_cut;
@@ -1369,17 +1371,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       std::fprintf(stderr, "qwen38: XEN_HC_PAIR_NORM=1 %s\n",
                    pair_norm_ ? (nc_ == kMaxCards ? "on (TP4 GDN/QSA sums fused into MLP HC combine+norm up to 16 non-owner rows)"
                                                   : "on (TP2 GDN/QSA sums fused into MLP HC combine+norm up to 32 rows)")
-                              : "set but not applicable (needs TP2 or TP4, 4 streams, hidden 2560/2048, non-i8 wire): off");
+                              : "set but not applicable (needs TP2 or TP4, 4 streams, hidden 2560/2048, fp32/bf16/i8 wire): off");
     }
   }
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
-  // XEN_HC_PAIR_NORM: at TP2 the GDN / QSA sum of a decode step goes into the MLP mixer's combine + norm launch
-  // (k::hc_pair_combine_norm) instead of its own pair_reduce: 40 launches fewer per step, the same bits
-  if (util::env_flag("XEN_HC_PAIR_NORM")) {
-    pair_norm_ = nc_ == 2;
-    for (int c = 0; c < nc_ && pair_norm_; ++c) pair_norm_ = k::hc_pair_norm_supported(hs_.shape, &cards_[static_cast<size_t>(c)]->pw);
-    std::fprintf(stderr, "qwen38: XEN_HC_PAIR_NORM %s\n", pair_norm_ ? "on (decode sums of GDN / QSA taken into the MLP mixer's norm)" : "set but not applicable (TP2, hidden 2048, 4 streams, plain pair wire only): off");
-  }
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
       dec_stamps_[c] = static_cast<uint64_t *>(fab.alloc(static_cast<size_t>(c), kDecStampWords * 8));
