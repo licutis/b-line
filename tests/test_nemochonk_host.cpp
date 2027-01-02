@@ -797,6 +797,48 @@ void check_v143_tree_gdp_and_masks() {
   }
   check(bad_threw, "reject non-preorder parent");
 
+  // 1b. Multi-segment packed 32-row tree builds (pad_to_max=false): 4x8 and 6-chat layouts must never overrun
+  // adjacent arrays or overwrite chat 0's masks.
+  {
+    struct Guarded32 {
+      int32_t parent[32];
+      uint32_t mask[32];
+      int depth[32];
+      uint64_t canary = 0xDEADBEEFCAFEBABEull;
+    };
+    const int tree8[8] = {-1, 0, 1, 0, 3, 4, 3, 1};
+    const int tree6[6] = {-1, 0, 1, 0, 3, 1};
+    const int tree5[5] = {-1, 0, 1, 0, 3};
+    const int tree4[4] = {-1, 0, 0, 2};
+    auto check_packed = [&](const std::vector<const int *> &pars, const std::vector<int> &srs, const char *label) {
+      Guarded32 g{};
+      std::fill(std::begin(g.parent), std::end(g.parent), -99);
+      std::fill(std::begin(g.mask), std::end(g.mask), 0xAAAAAAAAu);
+      std::fill(std::begin(g.depth), std::end(g.depth), -77);
+      int r0 = 0;
+      for (size_t k = 0; k < srs.size(); ++k) {
+        build_tree_masks(pars[k], srs[k], g.parent + r0, g.mask + r0, g.depth + r0, /*pad_to_max=*/false);
+        r0 += srs[k];
+      }
+      check(g.canary == 0xDEADBEEFCAFEBABEull, (std::string(label) + ": no OOB write past 32 rows").c_str());
+      r0 = 0;
+      for (size_t k = 0; k < srs.size(); ++k) {
+        int32_t rp[kMaxTreeVerifyRows]{};
+        uint32_t rm[kMaxTreeVerifyRows]{};
+        int rd[kMaxTreeVerifyRows]{};
+        build_tree_masks(pars[k], srs[k], rp, rm, rd, /*pad_to_max=*/true);
+        for (int j = 0; j < srs[k]; ++j) {
+          check(g.parent[r0 + j] == rp[j], (std::string(label) + ": parent intact").c_str());
+          check(g.mask[r0 + j] == rm[j], (std::string(label) + ": mask intact").c_str());
+          check(g.depth[r0 + j] == rd[j], (std::string(label) + ": depth intact").c_str());
+        }
+        r0 += srs[k];
+      }
+    };
+    check_packed({tree8, tree8, tree8, tree8}, {8, 8, 8, 8}, "multi-tree 4x8");
+    check_packed({tree6, tree6, tree6, tree5, tree5, tree4}, {6, 6, 6, 5, 5, 4}, "multi-tree 6-chat");
+  }
+
   // 2. Exact tree-GDP vs sequential step-by-step GDP equivalence across all 12 tree nodes!
   constexpr int LH = 2, K = 8, V = 8, U = 3, N = 12;
   const int q_w = LH * K, v_w = LH * V;

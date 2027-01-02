@@ -10696,7 +10696,7 @@ public:
           const int r0 = row0_v[static_cast<size_t>(k)];
           const int sr = rows_v[static_cast<size_t>(k)];
           build_tree_masks(seg_parents[static_cast<size_t>(k)], sr, tree_parent_h_.data() + r0,
-                           tree_mask_h_.data() + r0, tree_depth_h_.data() + r0);
+                           tree_mask_h_.data() + r0, tree_depth_h_.data() + r0, /*pad_to_max=*/false);
         }
       }
 

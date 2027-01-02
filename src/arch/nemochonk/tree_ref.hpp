@@ -16,7 +16,8 @@ inline constexpr int kMaxTreeVerifyRows = 16;
 //   out_mask[r]:   bit j set iff node j (0 <= j <= r) is an ancestor of r (including self)
 //   out_depth[r]:  root-to-node depth (0 for r=0, out_depth[parent[r]] + 1 for r>0)
 // Returns max depth across 0..rows-1.
-inline int build_tree_masks(const int *parent, int rows, int32_t *out_parent, uint32_t *out_mask, int *out_depth) {
+inline int build_tree_masks(const int *parent, int rows, int32_t *out_parent, uint32_t *out_mask, int *out_depth,
+                            bool pad_to_max = true) {
   if (rows < 1 || rows > kMaxTreeVerifyRows)
     throw std::invalid_argument("NemoChonk tree verify: rows must be in 1..16");
   int max_d = 0;
@@ -38,10 +39,12 @@ inline int build_tree_masks(const int *parent, int rows, int32_t *out_parent, ui
         max_d = out_depth[r];
     }
   }
-  for (int r = rows; r < kMaxTreeVerifyRows; ++r) {
-    out_parent[r] = r - 1;
-    out_mask[r] = (1u << (r + 1)) - 1u;
-    out_depth[r] = r;
+  if (pad_to_max) {
+    for (int r = rows; r < kMaxTreeVerifyRows; ++r) {
+      out_parent[r] = r - 1;
+      out_mask[r] = (1u << (r + 1)) - 1u;
+      out_depth[r] = r;
+    }
   }
   return max_d;
 }
