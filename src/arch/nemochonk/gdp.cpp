@@ -269,7 +269,7 @@ void chunk_gdp(Layer &l, int rows, const float *qkv, const float *decay, const f
 
 Gdp::Gdp(Layer &l, int slots) : owner_(&l), slots_(slots), next_(size_t(slots), 0) {
   if (!l.q.is_in_order() || slots < 1 || slots > arch::nemochonk::kMaxSlots)
-    throw std::invalid_argument("GDP requires an in-order queue and 1..8 slots");
+    throw std::invalid_argument("GDP requires an in-order queue and 1..16 slots");
   check_dims(l, "attn_q.weight", 3072, q_width);
   check_dims(l, "attn_k.weight", 3072, updates * q_width);
   check_dims(l, "attn_v.weight", 3072, updates * v_width);

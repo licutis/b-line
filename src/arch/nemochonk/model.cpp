@@ -1346,7 +1346,7 @@ struct Model::Impl {
         slot_pos(size_t(slots), 0), head_transfer(size_t(std::max(4, slots)) * dim), use_graphs(capture),
         outer(configured_chunk(chunk)), row(vocab_size) {
     ensure(arch::nemochonk::context_supported(ctx), "expected 1..1048576 context");
-    ensure(num_slots >= 1 && num_slots <= arch::nemochonk::kMaxSlots, "expected 1..8 slots");
+    ensure(num_slots >= 1 && num_slots <= arch::nemochonk::kMaxSlots, "expected 1..16 slots");
     ensure(snapshots >= 0 && snapshots <= 128, "invalid snapshot capacity");
     cache.resize(size_t(snapshots));
     verify_inputs.resize(size_t(std::max(head_batch, copy_max_rows)), 0);

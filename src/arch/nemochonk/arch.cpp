@@ -211,7 +211,7 @@ public:
   model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     require(!ck.size(), "SafeTensors-only budget is unsupported");
     require(p.cards == 2 && p.seqs >= 1 && p.seqs <= kMaxSlots && !p.drafter && context_supported(p.context),
-            "expected two cards, 1..8 sequences, context 1..1048576 and no drafter");
+            "expected two cards, 1..16 sequences, context 1..1048576 and no drafter");
     require(std::isfinite(p.bandwidth_gbs) && p.bandwidth_gbs > 0 && std::isfinite(p.vram_gib) &&
                 std::isfinite(p.reserve_gib) && p.reserve_gib >= 0,
             "invalid device budget");

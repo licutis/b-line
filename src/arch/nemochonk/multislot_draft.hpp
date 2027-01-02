@@ -86,14 +86,31 @@ inline std::vector<DFlashBatchChunk> plan_dflash_chunks(const std::vector<int> &
   return chunks;
 }
 
-// Lossless 60-bit signature encoding (n_segs, seg_slot[0..n-1] in 0..7, seg_rows[0..n-1] in 1..16)
-// for multi-slot verify SYCL graph keys.
-inline uint64_t pack_slot_rows_sig(const int *seg_slot, const int *seg_rows, int n_segs) {
-  uint64_t sig = static_cast<uint64_t>(n_segs & 0xF) << 60;
+// Lossless 136-bit signature encoding (n_segs in 0..16, seg_slot[0..n-1] in 0..15, seg_rows[0..n-1] in 1..16)
+// for multi-slot verify SYCL graph keys (supports up to 16 concurrent slots without 64-bit truncation).
+struct SlotRowsSig {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  uint8_t n_segs = 0;
+  bool operator==(const SlotRowsSig &o) const noexcept { return lo == o.lo && hi == o.hi && n_segs == o.n_segs; }
+  bool operator!=(const SlotRowsSig &o) const noexcept { return !(*this == o); }
+  bool operator<(const SlotRowsSig &o) const noexcept {
+    if (n_segs != o.n_segs) return n_segs < o.n_segs;
+    if (hi != o.hi) return hi < o.hi;
+    return lo < o.lo;
+  }
+};
+
+inline SlotRowsSig pack_slot_rows_sig(const int *seg_slot, const int *seg_rows, int n_segs) {
+  SlotRowsSig sig;
+  sig.n_segs = static_cast<uint8_t>(std::clamp(n_segs, 0, kMaxSlots));
   for (int k = 0; k < n_segs && k < kMaxSlots; ++k) {
-    const uint64_t entry = (static_cast<uint64_t>(seg_slot[k] & 0x7) << 4) |
+    const uint64_t entry = (static_cast<uint64_t>(seg_slot[k] & 0xF) << 4) |
                            static_cast<uint64_t>((seg_rows[k] - 1) & 0xF);
-    sig |= (entry << (k * 7));
+    if (k < 8)
+      sig.lo |= (entry << (k * 8));
+    else
+      sig.hi |= (entry << ((k - 8) * 8));
   }
   return sig;
 }

@@ -14,8 +14,8 @@ int main() {
   int64_t moved = 0, refused = 0, bad = 0;
   for (int seed = 0; seed < 200; ++seed) {
     std::mt19937 rng(seed);
-    const int slots = 1 + int(rng() % 8);
-    const int64_t ctx = 32 * P, total = ctx * (1 + int64_t(rng() % slots));
+    const int slots = 1 + int(rng() % 16);
+    const int64_t ctx = 32 * P, total = ctx * (1 + int64_t(rng() % std::min(slots, 8)));
     KvPool pool(slots, ctx, total);
     std::vector<uint32_t> mem(size_t(total / P), 0);  // one word a page
     std::vector<std::vector<uint32_t>> want(static_cast<size_t>(slots));
@@ -55,6 +55,38 @@ int main() {
         for (size_t i = 0; i < want[size_t(o)].size(); ++i)
           if (mem[size_t(pool.base(o) / P) + i] != want[size_t(o)][i]) ++bad;
       }
+    }
+  }
+  // Deterministic near-full 16-slot split-compaction stress (gap == 0 regime):
+  // Growing a middle slot across 15 consecutive pages when free < 16 pages must NOT re-compact every page:
+  // at most 1 local 1-page left-shift into slot 6's trailing hole + 1 split compaction, then 0 moves for the rest!
+  {
+    const int slots = 16;
+    const int64_t ctx = 256 * P, total = 1024 * P;
+    KvPool pool(slots, ctx, total);
+    std::vector<KvMove> mv;
+    // Fill 16 slots to 63 pages each -> 1008 pages used, 16 pages free (gap == 0 for any growth > 0).
+    for (int s = 0; s < slots; ++s) {
+      mv.clear();
+      if (!pool.reserve(s, 63 * P, mv)) ++bad;
+    }
+    int compactions = 0;
+    for (int g = 1; g <= 15; ++g) {
+      mv.clear();
+      if (!pool.reserve(7, (63 + g) * P, mv)) ++bad;
+      if (!mv.empty()) ++compactions;
+    }
+    if (compactions > 2) {
+      std::fprintf(stderr, "near-full 16-slot split compaction regressed: %d compactions (expected <= 2)\n", compactions);
+      ++bad;
+    }
+    // Verify disjointness and bounds after split compaction.
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    for (int s = 0; s < slots; ++s) ranges.push_back({pool.base(s), pool.base(s) + pool.held(s)});
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      if (ranges[i].first < 0 || ranges[i].second > total) ++bad;
+      if (i > 0 && ranges[i - 1].second > ranges[i].first) ++bad;
     }
   }
   std::printf("nemochonk kv pool: %lld moves, %lld refusals, %lld errors\n", (long long)moved, (long long)refused, (long long)bad);

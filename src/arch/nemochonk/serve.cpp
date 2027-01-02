@@ -100,7 +100,7 @@ double engram_graft_gib(const serve::Options &o) {
 }
 // Tokens of KV the slots share; 0 = each has its own --context.
 int64_t kv_pool(const serve::Options &o) {
-  return o.kv_pool_tokens > 0 && o.kv_pool_tokens < o.context * o.slots ? o.kv_pool_tokens : 0;
+  return o.kv_pool_tokens > 0 && o.kv_pool_tokens < int64_t(o.context) * int64_t(o.slots) ? o.kv_pool_tokens : 0;
 }
 class Backend final : public serve::Backend {
   std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives model_ and loop-hook captures
@@ -326,11 +326,14 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
         has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
                     vision_gib(o) + engram_graft_gib(o);
-    const double kv_tokens = kv_pool(o) ? double(kv_pool(o)) : double(o.slots) * double(o.context);
+    const int64_t kv_tok = kv_pool(o) ? kv_pool(o) : int64_t(o.slots) * int64_t(o.context);
+    p.kv_tokens = kv_tok;
+    const double kv_tokens = double(kv_tok);
     p.kv_gib = kv_tokens * kv_per_tok / gib + (mtp_dir.empty() ? 0.0 : kv_tokens * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);
     p.scratch_gib = std::max(0.5, o.reserve_gib) + 0.65;
-    p.prefix_gib = snapshots(o) * (snapshot_gib(!mtp_dir.empty()) + double(o.context) * kv_per_tok / (4. * gib));
+    // PR #203: snapshots keep KV rows in-place on GPU and only copy recurrent GDP/MTP state to host RAM.
+    p.prefix_gib = snapshots(o) * snapshot_gib(!mtp_dir.empty());
     const auto host = util::host_mem();
     p.host_total_gib = host.total / gib;
     p.host_available_gib = host.available / gib;

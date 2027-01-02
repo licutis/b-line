@@ -5806,7 +5806,7 @@ class TpModel final : public TpStepModel {
   };
   using GraphKey = std::tuple<int, int, int, int, uint32_t, size_t>;  // the last: the slot's KV base, recorded into the graph
   // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (graft_on<<2)|(need_tape<<1)|(parity&1))
-  using MultiGraphKey = std::tuple<uint64_t, uint8_t, int, uint8_t, std::array<size_t, arch::nemochonk::kMaxSlots>>;  // + the KV bases
+  using MultiGraphKey = std::tuple<arch::nemochonk::SlotRowsSig, uint16_t, int, uint8_t, std::array<size_t, arch::nemochonk::kMaxSlots>>;  // + the KV bases
 
   // The recurrent state at a position. The KV rows below it stay in the slot: the engine frees a snapshot before anything
   // writes or releases them (core/batch_engine.hpp, snap_restore / snap_fork), so a copy would only cost host RAM and time.
@@ -6563,7 +6563,7 @@ class TpModel final : public TpStepModel {
 
   // Multi-slot batched DSA branch (supports both SYCL graph capture via S.pos_d[sg] and eager fallback)
   void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool graph_mode, int idx_bucket,
-                               uint8_t sparse_mask) {
+                               uint16_t sparse_mask) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const int rows = smap.count;
@@ -6757,7 +6757,7 @@ class TpModel final : public TpStepModel {
   }
 
   void submit_card_block_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool pre_read_done,
-                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint8_t sparse_mask) {
+                               bool gdp_verify_tape, bool graph_mode, int idx_bucket, uint16_t sparse_mask) {
     auto &q = *S.q;
     const int rows = smap.count;
     if (!pre_read_done) {
@@ -7113,7 +7113,7 @@ class TpModel final : public TpStepModel {
   }
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
-                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint8_t sparse_mask = 0,
+                           int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint16_t sparse_mask = 0,
                            int layer_lo = 0, int layer_hi = 40) {
     in_graph_ = graph_mode;
     if (graph_mode && layer_lo == 0) {
@@ -7430,6 +7430,7 @@ class TpModel final : public TpStepModel {
     ensure(has_mtp_ && depth_ > 0 && slot >= 0 && slot < num_slots_, "invalid mtp_propose");
     const int p = slot_pos_[static_cast<size_t>(slot)];
     ensure(p > 0 && count >= 0 && count <= depth_, "invalid mtp count");
+    if (count > 0) kv_guard(slot, std::min<int64_t>(ctx_, int64_t(p) + count));
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> res;
     for (int step_i = 0; step_i < count && p + step_i + 1 < ctx_; ++step_i) {
@@ -9369,18 +9370,25 @@ public:
   }
   // Copied lookup rows and the drafter's trees write further ahead than the drafter's own depth.
   int64_t kv_ahead(int depth) const override {
-    return std::max<int64_t>(core::StepModel::kv_ahead(depth), 2 + 2 * arch::nemochonk::kMaxMultiVerifyRows);
+    return std::max<int64_t>(core::StepModel::kv_ahead(depth), 2 + 2 * arch::nemochonk::kMaxSingleVerifyRows);
   }
   // The snapshot record holds the KV rows as well.
   bool spill_kv_record() const override { return false; }
   bool kv_reserve(int slot, int64_t tokens) override {
     if (!pool_.on()) return true;
+    std::array<size_t, arch::nemochonk::kMaxSlots> prev_bases{};
+    for (int s = 0; s < num_slots_; ++s) prev_bases[static_cast<size_t>(s)] = kv_base(s);
     std::vector<KvMove> moves;
     if (!pool_.reserve(slot, tokens, moves)) return false;
-    if (!moves.empty()) kv_move(moves);
+    if (!moves.empty()) {
+      uint32_t moved_mask = 0;
+      for (int s = 0; s < num_slots_; ++s)
+        if (kv_base(s) != prev_bases[static_cast<size_t>(s)]) moved_mask |= (1u << s);
+      kv_move(moves, moved_mask);
+    }
     return true;
   }
-  void kv_move(const std::vector<KvMove> &moves) {
+  void kv_move(const std::vector<KvMove> &moves, uint32_t moved_mask) {
     const double t0 = prof_now_ms();
     int64_t rows = 0;
     for (auto &S : cs_) S.q->wait_and_throw();
@@ -9411,6 +9419,15 @@ public:
       }
     }
     for (auto &S : cs_) S.q->wait_and_throw();
+    if (moved_mask != 0) {
+      for (auto it = graphs_.begin(); it != graphs_.end(); ) {
+        const int gs = std::get<0>(it->first);
+        if (gs >= 0 && gs < arch::nemochonk::kMaxSlots && ((moved_mask >> gs) & 1u))
+          it = graphs_.erase(it);
+        else
+          ++it;
+      }
+    }
     std::fprintf(stderr, "NemoChonk: KV pool: %zu range(s), %lld tokens moved in %.1f ms\n", moves.size(),
                  static_cast<long long>(rows), prof_now_ms() - t0);
   }
@@ -9420,6 +9437,10 @@ public:
       slot_pos_[static_cast<size_t>(slot)] = 0;
       tree_parents_[static_cast<size_t>(slot)].clear();
       if (engram_graft_) engram_graft_->reset_slot(slot);
+      if (pending_slot_ == slot) {
+        pending_slot_ = -1;
+        pending_row_ = -1;
+      }
     }
   }
 
@@ -9513,7 +9534,7 @@ public:
   // ---------- Decode step (untouched SYCL graph fast path for slots==1, batched TpSlotMap for multi-slot!) ----------
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
     const int n_seqs = static_cast<int>(slots.size());
-    ensure(n_seqs >= 1 && n_seqs <= num_slots_ && n_seqs <= 8, "invalid decode batch");
+    ensure(n_seqs >= 1 && n_seqs <= num_slots_ && n_seqs <= arch::nemochonk::kMaxSlots, "invalid decode batch");
     uint32_t seen_slots = 0;
     for (int r = 0; r < n_seqs; ++r) {
       const int sr = slots[static_cast<size_t>(r)];
@@ -9785,7 +9806,7 @@ public:
         ensure(total_rows <= verify_tape_rows_, "multi-slot verify requires 16-row verify tape");
 
       bool boundary_any = false;
-      uint8_t sparse_mask = 0;
+      uint16_t sparse_mask = 0;
       int bucket = 0;
       TpSegPos8 seg_p0{};
       for (int k = 0; k < n_seqs; ++k) {
@@ -9796,7 +9817,7 @@ public:
         seg_p0.p[k] = static_cast<int32_t>(p0);
         if (p0 < kDsaTop && p0 + sr > kDsaTop) boundary_any = true;
         if (p0 >= kDsaTop) {
-          sparse_mask |= static_cast<uint8_t>(1u << k);
+          sparse_mask |= static_cast<uint16_t>(1u << k);
           bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
         }
       }
@@ -9821,7 +9842,7 @@ public:
       bool replayed = false;
       if (try_graph) {
         const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
-        const uint64_t sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
+        const auto sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
         const uint8_t flags = static_cast<uint8_t>((graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity_ & 1u));
         std::array<size_t, arch::nemochonk::kMaxSlots> bases{};
         for (int k = 0; k < n_seqs; ++k) bases[static_cast<size_t>(k)] = kv_base(smap.seg_slot[k]);
@@ -10537,6 +10558,8 @@ public:
     if (id >= 0) {
       ensure(src >= 0 && src < num_slots_ && id < snap_capacity() && snaps_[static_cast<size_t>(id)].live, "invalid snap_fork");
       const int rows = snaps_[static_cast<size_t>(id)].pos;
+      kv_guard(src, rows);
+      kv_guard(dst, rows);
       for (auto &S : cs_) {
         for (auto &b : S.blocks)
           if (b.is_dsa) dsa_kv_copy_d2d(b, *S.q, dst, src, rows);
@@ -10549,6 +10572,8 @@ public:
     ensure(src >= 0 && src < num_slots_ && slot_pos_[static_cast<size_t>(src)] > 0, "invalid snap_fork src");
     if (dst == src) return;
     const int pos = slot_pos_[static_cast<size_t>(src)];
+    kv_guard(src, pos);
+    kv_guard(dst, pos);
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
@@ -10856,6 +10881,7 @@ public:
       return false;
 
     const int pos = static_cast<int>(u_pos);
+    kv_guard(slot, pos);
     const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
     const size_t gdp_card_bytes = gdp_snap_floats_per_card() * sizeof(float);
     const size_t kv_base_off = 64 + size_t(C_) * gdp_card_bytes;

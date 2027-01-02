@@ -732,16 +732,17 @@ static void check_issue72_shared_multislot_drafting() {
           "asymmetric keep > 8 splits into 2 chunks");
   }
 
-  // Lossless 60-bit multi-slot graph key signature bijection checks
+  // Lossless 136-bit multi-slot graph key signature bijection checks (16 slots)
   {
     const int sl_a[4] = {0, 1, 2, 3}, rw_a[4] = {4, 4, 4, 4};
-    const int sl_b[4] = {0, 1, 2, 4}, rw_b[4] = {4, 4, 4, 4};
+    const int sl_b[4] = {0, 1, 2, 14}, rw_b[4] = {4, 4, 4, 4};
     const int sl_c[4] = {0, 1, 2, 3}, rw_c[4] = {4, 4, 4, 3};
-    const int sl_d[8] = {0, 1, 2, 3, 4, 5, 6, 7}, rw_d[8] = {2, 2, 2, 2, 2, 2, 2, 2};
-    const uint64_t sa = pack_slot_rows_sig(sl_a, rw_a, 4);
-    const uint64_t sb = pack_slot_rows_sig(sl_b, rw_b, 4);
-    const uint64_t sc = pack_slot_rows_sig(sl_c, rw_c, 4);
-    const uint64_t sd = pack_slot_rows_sig(sl_d, rw_d, 8);
+    const int sl_d[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const int rw_d[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const auto sa = pack_slot_rows_sig(sl_a, rw_a, 4);
+    const auto sb = pack_slot_rows_sig(sl_b, rw_b, 4);
+    const auto sc = pack_slot_rows_sig(sl_c, rw_c, 4);
+    const auto sd = pack_slot_rows_sig(sl_d, rw_d, 16);
     check(sa != sb && sa != sc && sb != sc && sa != sd, "slot_rows_sig collision-free");
     check(pack_slot_rows_sig(sl_a, rw_a, 4) == sa, "slot_rows_sig deterministic");
   }
