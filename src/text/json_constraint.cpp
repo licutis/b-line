@@ -1507,6 +1507,7 @@ class SpecT final : public core::ConstraintSpec {
   SpecT(G g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after, std::string wire)
       : g_(std::move(g)), v_(std::move(v)), start_after_(start_after), wire_(std::move(wire)) {}
   std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ConstraintT<G>>(*this, start_after_); }
+  int64_t vocab_size() const override { return v_->vocab(); }
   std::string wire() const override { return wire_; }
   const G &grammar() const { return g_; }
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }

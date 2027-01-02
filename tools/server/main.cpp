@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "options.hpp"
+#include "thinking.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/hybrid_engine.hpp"
 #include "xenithium/core/stub_engine.hpp"
@@ -168,7 +169,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 }
 
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms, const text::Tokenizer &tok) {
+                               double arch_part_ms, const text::Tokenizer &tok, std::string *thinking_end_label = nullptr) {
   core::BatchConfig bc;
   bc.model = info;
   bc.eos_ids = eos;
@@ -211,22 +212,8 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): the closing string is encoded once here, with the
   // checkpoint's own tokenizer, so the engine injects tokens the model was trained on. Without either the closing
   // string's tokens or the block's own end token there is nothing to inject, and the engine leaves every request alone.
-  bc.thinking_budget = o.thinking_budget;
-  if (o.thinking_budget > 0) {
-    bc.thinking_close = tok.encode(o.thinking_end_str);
-    bc.thinking_end = tok.token_id("</think>");
-    if (bc.thinking_end < 0) bc.thinking_end = tok.token_id("</think:opensource>");  // Hy4.1
-    if (const int32_t eom = tok.token_id("<|eom|>"); bc.thinking_end < 0 && eom >= 0 && tok.token_id("<|message|>") >= 0) {
-      // Muse-Glimmer: reasoning is a message to "self" that <|eom|> ends; the model opens the next one (its answer) itself. The closing
-      // text goes without the "</think>" its vocabulary does not have.
-      std::string close = o.thinking_end_str;
-      if (const size_t p = close.find("</think>"); p != std::string::npos) close.erase(p);
-      while (!close.empty() && close.back() == '\n') close.pop_back();
-      bc.thinking_close = tok.encode(close);
-      bc.thinking_open = tok.encode(" to=self<|message|>");
-      bc.thinking_end = eom;
-    }
-  }
+  const std::string end_label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+  if (thinking_end_label) *thinking_end_label = end_label;
   return bc;
 }
 
@@ -417,10 +404,10 @@ int server_main(int argc, char **argv) {
     if (auto remote = backend->make_engine(info, eos)) {  // an engine that is not a StepModel (DeepSeek-V4.1: its engine process over loopback)
       engine = std::move(remote);
     } else {
-      core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
+      std::string thinking_end_label;
+      core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok, &thinking_end_label);
       if (o.thinking_budget > 0) {
-        const std::string end_note =
-            bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
+        const std::string end_note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, thinking_end_label);
         std::fprintf(stderr, "server: thinking budget %d reasoning tokens, then %zu close token(s)%s\n", o.thinking_budget,
                      bc.thinking_close.size(), end_note.c_str());
       }

@@ -25,14 +25,20 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
-#include "../tools/server/options.hpp"  // the server's own command line (built into this gate)
+#include "../tools/server/options.hpp"   // the server's own command line (built into this gate)
+#include "../tools/server/thinking.hpp"  // thinking-budget token resolution and startup log formatting
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/serve/options.hpp"
+#include "xenithium/text/tokenizer.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace core = xenithium::core;
 
@@ -494,6 +500,250 @@ void test_options() {
   ::unsetenv("XEN_THINKING_BUDGET");
 }
 
+// ---- thinking-budget token resolution & startup log formatting ---------------------------------------------------------
+
+void load_test_tokenizer(const std::string &tag, const std::vector<std::string> &added_tokens, xenithium::text::Tokenizer &tok) {
+  const std::filesystem::path td =
+      std::filesystem::temp_directory_path() / ("thinking-budget-tok-" + tag + "-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(td);
+  auto byte_char = [](int b) {
+    int map[256], n = 0;
+    for (int c = 0; c < 256; ++c) {
+      const bool direct = (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255);
+      map[c] = direct ? c : 256 + n++;
+    }
+    const int cp = map[b];
+    std::string s;
+    if (cp < 0x80) s += static_cast<char>(cp);
+    else {
+      s += static_cast<char>(0xC0 | (cp >> 6));
+      s += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    return s;
+  };
+  std::string v = "{";
+  for (int b = 0; b < 256; ++b) {
+    if (b) v += ",";
+    xenithium::json::write_string(byte_char(b), v);
+    v += ":" + std::to_string(b);
+  }
+  v += "}";
+  const std::string re =
+      "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+";
+  {
+    std::ofstream out(td / "tokenizer.json");
+    out << "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,"
+           "\"normalizer\":{\"type\":\"NFC\"},"
+           "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\""
+        << re
+        << "\"},\"behavior\":\"Isolated\",\"invert\":false},"
+           "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":false}]},"
+           "\"post_processor\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false},"
+           "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"trim_offsets\":true,\"use_regex\":true},"
+           "\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":\"\","
+           "\"end_of_word_suffix\":\"\",\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":false,"
+           "\"vocab\":"
+        << v << ",\"merges\":[]},\"added_tokens\":[";
+    for (size_t i = 0; i < added_tokens.size(); ++i) {
+      if (i) out << ",";
+      std::string quoted;
+      xenithium::json::write_string(added_tokens[i], quoted);
+      out << "{\"id\":" << (256 + i) << ",\"content\":" << quoted
+          << ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}";
+    }
+    out << "]}";
+  }
+  std::string err;
+  const bool ok = tok.load(td.string(), err);
+  std::filesystem::remove_all(td);
+  expect(ok, "thinking-config tokenizer (" + tag + ") loaded: " + err);
+}
+
+bool single_line(const std::string &s) { return s.find('\n') == std::string::npos && s.find('\r') == std::string::npos; }
+
+void test_thinking_budget_config_and_log() {
+  // 1. Qwen-style (</think>) with default multi-line --thinking-end-str: log prints only "</think> = <id>", single-line.
+  {
+    xenithium::text::Tokenizer tok;
+    load_test_tokenizer("qwen", {"</think>"}, tok);
+    xenithium::serve::Options o;
+    o.thinking_budget = 4096;
+    core::BatchConfig bc;
+    const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+    const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+    expect(bc.thinking_end == 256 && bc.thinking_open.empty(), "config qwen: resolves </think> id=256 with empty thinking_open");
+    expect(std::find(bc.thinking_close.begin(), bc.thinking_close.end(), 256) != bc.thinking_close.end(),
+           "config qwen: thinking_close includes </think>");
+    expect(single_line(note) && note == " (</think> = 256)", "config qwen: single-line resolved delimiter log (" + note + ")");
+  }
+
+  // 2. Hy4.1-style (</think:opensource>) with default --thinking-end-str.
+  {
+    xenithium::text::Tokenizer tok;
+    load_test_tokenizer("hy41", {"</think:opensource>"}, tok);
+    xenithium::serve::Options o;
+    o.thinking_budget = 4096;
+    core::BatchConfig bc;
+    const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+    const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+    expect(bc.thinking_end == 256, "config hy41: resolves </think:opensource> id=256");
+    expect(single_line(note) && note == " (</think:opensource> = 256)", "config hy41: single-line log (" + note + ")");
+  }
+
+  // 3. Muse-Glimmer (<|eom|> + <|message|>) with default --thinking-end-str.
+  {
+    xenithium::text::Tokenizer tok;
+    load_test_tokenizer("muse", {"<|eom|>", "<|message|>"}, tok);
+    xenithium::serve::Options o;
+    o.thinking_budget = 4096;
+    core::BatchConfig bc;
+    const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+    const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+    const std::string close_txt = tok.decode(bc.thinking_close, false);
+    expect(bc.thinking_end == 256 && !bc.thinking_open.empty(), "config muse: resolves <|eom|> and thinking_open");
+    expect(close_txt.find("</think>") == std::string::npos && !close_txt.empty() && close_txt.back() != '\n',
+           "config muse: strips </think> and trailing newlines (" + close_txt + ")");
+    expect(single_line(note) && note == " (<|eom|> = 256)", "config muse: single-line log (" + note + ")");
+  }
+
+  // 4. NemoChonk ([THINK] + [/THINK]): zero-flag default AND explicit --thinking-end-str variants.
+  {
+    xenithium::text::Tokenizer tok;
+    load_test_tokenizer("nemo", {"[THINK]", "[/THINK]"}, tok);
+    // 4a. Zero-flag default --thinking-end-str: strips literal "</think>\n\n", keeps clean lead-in; think_cut appends [/THINK].
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      const std::string close_txt = tok.decode(bc.thinking_close, false);
+      expect(bc.thinking_end == 257 && bc.thinking_open == std::vector<int32_t>{256},
+             "config nemo default: resolves [/THINK]=257 and thinking_open={[THINK]=256}");
+      expect(close_txt == "\n\nI have thought enough; time to answer.",
+             "config nemo default: strips </think> and trailing newlines before [/THINK] (" + close_txt + ")");
+      expect(std::find(bc.thinking_close.begin(), bc.thinking_close.end(), 257) == bc.thinking_close.end(),
+             "config nemo default: thinking_close has no duplicate [/THINK] (think_cut appends it)");
+      expect(single_line(note) && note == " ([/THINK] = 257)", "config nemo default: single-line log (" + note + ")");
+    }
+    // 4b. Explicit --thinking-end-str "[/THINK]": encodes directly to {[/THINK]}.
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str = "[/THINK]";
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 257 && bc.thinking_open == std::vector<int32_t>{256},
+             "config nemo explicit [/THINK]: resolves end=257 open={256}");
+      expect(bc.thinking_close == std::vector<int32_t>{257},
+             "config nemo explicit [/THINK]: thinking_close == {257}");
+      expect(single_line(note) && note == " ([/THINK] = 257)", "config nemo explicit [/THINK]: single-line log (" + note + ")");
+    }
+    // 4c. Explicit --thinking-end-str "\n\nDone.\n[/THINK]\n\n": preserves user's custom string around [/THINK].
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str = "\n\nDone.\n[/THINK]\n\n";
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 257 && tok.decode(bc.thinking_close, false) == "\n\nDone.\n[/THINK]\n\n",
+             "config nemo custom [/THINK]: preserves custom text and trailing newlines");
+      expect(single_line(note) && note == " ([/THINK] = 257)", "config nemo custom [/THINK]: single-line log (" + note + ")");
+    }
+    // 4d. Explicit empty --thinking-end-str "": empty close; think_cut appends [/THINK].
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str.clear();
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 257 && bc.thinking_close.empty(), "config nemo empty close: resolves [/THINK]=257");
+      expect(single_line(note) && note == " ([/THINK] = 257)", "config nemo empty close: single-line log (" + note + ")");
+    }
+    // 4e. Single-token non-delimiter lead-in (".") still resolves native [/THINK] + [THINK] (precedence over custom fallback).
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str = ".";
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 257 && bc.thinking_open == std::vector<int32_t>{256},
+             "config nemo single-token lead-in: still resolves [/THINK]=257 and [THINK]=256");
+      expect(tok.decode(bc.thinking_close, false) == ".", "config nemo single-token lead-in: preserves '.' close text");
+      expect(single_line(note) && note == " ([/THINK] = 257)", "config nemo single-token lead-in: single-line log (" + note + ")");
+    }
+    // 4f. Custom string containing both literal "</think>" and "[/THINK]" is preserved verbatim.
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str = "keep </think> literal[/THINK]";
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 257 && tok.decode(bc.thinking_close, false) == "keep </think> literal[/THINK]",
+             "config nemo explicit [/THINK] with literal </think>: preserved verbatim");
+      expect(single_line(note) && note == " ([/THINK] = 257)", "config nemo literal </think>+[/THINK]: single-line log");
+    }
+    // 4g. Budget 0 clears a pre-populated BatchConfig and returns empty label.
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 0;
+      core::BatchConfig bc;
+      bc.thinking_budget = 10;
+      bc.thinking_open = {256};
+      bc.thinking_close = {257};
+      bc.thinking_end = 257;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      expect(label.empty() && bc.thinking_budget == 0 && bc.thinking_open.empty() && bc.thinking_close.empty() && bc.thinking_end == -1,
+             "config budget 0: resets pre-populated BatchConfig fields");
+    }
+  }
+
+  // 5. Custom single-token delimiter (including a newline inside the token text) stays single-line in startup log.
+  {
+    xenithium::text::Tokenizer tok;
+    load_test_tokenizer("custom", {"<|end_thought|>", "<|end|>\n"}, tok);
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str = "<|end_thought|>";
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 256 && single_line(note) && note == " (<|end_thought|> = 256)",
+             "config custom token: resolves id=256 and single-line log (" + note + ")");
+    }
+    {
+      xenithium::serve::Options o;
+      o.thinking_budget = 4096;
+      o.thinking_end_str = "<|end|>\n";
+      core::BatchConfig bc;
+      const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+      const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+      expect(bc.thinking_end == 257 && single_line(note) && note == " (<|end|>\\n = 257)",
+             "config custom token with newline: escapes newline in log (" + note + ")");
+    }
+  }
+
+  // 6. Tokenizer with no thinking-end token: default multi-line --thinking-end-str never leaks into startup log.
+  {
+    xenithium::text::Tokenizer tok;
+    load_test_tokenizer("none", {"</s>"}, tok);
+    xenithium::serve::Options o;
+    o.thinking_budget = 4096;
+    core::BatchConfig bc;
+    const std::string label = xenithium::server_cli::configure_thinking_budget(o, tok, bc);
+    const std::string note = xenithium::server_cli::thinking_budget_end_note(bc.thinking_end, label);
+    expect(bc.thinking_end < 0 && label.empty(), "config none: thinking_end=-1");
+    expect(single_line(note) && note == " (this tokenizer has no thinking-end token)",
+           "config none: single-line fallback log without raw --thinking-end-str (" + note + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -509,6 +759,7 @@ int main() {
     test_kv_state_consistent();
     test_forced_close_is_not_a_stop();
     test_options();
+    test_thinking_budget_config_and_log();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;
