@@ -1156,7 +1156,7 @@ int main() try {
     check(nemo_rank_uses_host_tape(2, 0) && nemo_rank_uses_host_tape(2, 1), "mode 2 uses host on all ranks");
   }
   {
-    // NemoGate (llm-cpm): response_format allows [THINK] or inner->allowed() at token 0,
+    // NemoGate: response_format allows [THINK] or inner->allowed() at token 0,
     // stays unconstrained during [THINK]...[/THINK], and enforces inner immediately if [THINK] is skipped.
     auto fmt = text::open_chat_format("nemochonk");
     check(fmt != nullptr && fmt->thinking(nullptr), "NemoChat::thinking() enabled");
@@ -1209,8 +1209,9 @@ int main() try {
     }
     text::Tokenizer tok;
     std::string err;
-    check(tok.load(td.string(), err), ("NemoGate test tokenizer load: " + err).c_str());
+    const bool tok_ok = tok.load(td.string(), err);
     std::filesystem::remove_all(td);
+    check(tok_ok, ("NemoGate test tokenizer load: " + err).c_str());
     const int32_t eos = tok.token_id("</s>");
     const int32_t t_open = tok.token_id("{");
     const int32_t t_close = tok.token_id("}");
@@ -1271,7 +1272,123 @@ int main() try {
       check(bit(c->allowed(), eos), "NemoGate path B allows EOS on complete JSON");
     }
 
-    // Path C: if real NemoChonk Tekken v15 tokenizer is mounted, exercise full 262144-token mask too.
+    // Path C: padded model vocab (cfg.vocab > tok.vocab_size(), both 64-aligned 384 and unaligned 385).
+    for (int64_t padded_vocab : {int64_t{384}, int64_t{385}}) {
+      auto pcv = text::ConstraintVocab::build(tok, padded_vocab, {eos});
+      auto pinner = text::compile_json_constraint(schema, false, pcv, -1, err);
+      check(pinner != nullptr && pinner->vocab_size() == padded_vocab, "NemoGate padded inner carries model vocab");
+      auto pgated = fmt->content_constraint(pinner, tok);
+      check(pgated != nullptr && pgated != pinner && pgated->vocab_size() == padded_vocab,
+            "NemoGate padded spec preserves model vocab");
+      auto pc = pgated->start();
+      const uint64_t *pm0 = pc->allowed();
+      check(pm0 != nullptr && bit(pm0, t_think) && bit(pm0, t_open) && !bit(pm0, t_x) && !bit(pm0, t_end_think),
+            "NemoGate padded mask allows [THINK] and '{'");
+      bool pad_zero = true;
+      for (int64_t id = tok.vocab_size(); id < padded_vocab; ++id)
+        if ((pm0[static_cast<size_t>(id) >> 6] >> (id & 63)) & 1) pad_zero = false;
+      check(pad_zero, "NemoGate padded mask keeps padded slots [tok.vocab_size(), cfg.vocab) disallowed");
+      pc->accept(t_think);
+      check(pc->allowed() == nullptr, "NemoGate padded unconstrained inside [THINK]");
+      pc->accept(t_end_think);
+      const uint64_t *pm1 = pc->allowed();
+      check(pm1 != nullptr && bit(pm1, t_open) && !bit(pm1, t_think), "NemoGate padded enforces inner after [/THINK]");
+    }
+
+    // Path D: smaller model vocab (cfg.vocab < tok.vocab_size()):
+    // - when [THINK] or [/THINK] falls outside cfg.vocab, content_constraint returns inner unwrapped;
+    // - when both fall inside cfg.vocab < tok.vocab_size(), first_mask_ sizes to cfg.vocab without over-reading inner.
+    {
+      auto scv = text::ConstraintVocab::build(tok, t_end_think, {eos});  // end_think == vocab (out of range)
+      auto sinner = text::compile_json_constraint(schema, false, scv, -1, err);
+      check(sinner != nullptr && sinner->vocab_size() == t_end_think, "NemoGate truncated inner vocab");
+      auto sgated = fmt->content_constraint(sinner, tok);
+      check(sgated == sinner, "NemoGate returns inner unwrapped when [/THINK] >= cfg.vocab");
+    }
+    {
+      const std::filesystem::path td2 =
+          std::filesystem::temp_directory_path() / ("nemo-gate-tok-small-" + std::to_string(::getpid()));
+      std::filesystem::create_directories(td2);
+      {
+        auto byte_char = [](int b) {
+          int map[256], n = 0;
+          for (int c = 0; c < 256; ++c) {
+            const bool direct = (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255);
+            map[c] = direct ? c : 256 + n++;
+          }
+          const int cp = map[b];
+          std::string s;
+          if (cp < 0x80) s += static_cast<char>(cp);
+          else {
+            s += static_cast<char>(0xC0 | (cp >> 6));
+            s += static_cast<char>(0x80 | (cp & 0x3F));
+          }
+          return s;
+        };
+        std::string v = "{";
+        for (int b = 0; b < 256; ++b) {
+          if (b) v += ",";
+          json::write_string(byte_char(b), v);
+          v += ":" + std::to_string(b);
+        }
+        v += "}";
+        const std::string re =
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+";
+        std::ofstream out(td2 / "tokenizer.json");
+        out << "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,"
+               "\"normalizer\":{\"type\":\"NFC\"},"
+               "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\""
+            << re
+            << "\"},\"behavior\":\"Isolated\",\"invert\":false},"
+               "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":false}]},"
+               "\"post_processor\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false},"
+               "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"trim_offsets\":true,\"use_regex\":true},"
+               "\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":\"\","
+               "\"end_of_word_suffix\":\"\",\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":false,"
+               "\"vocab\":"
+            << v
+            << ",\"merges\":[]},"
+               "\"added_tokens\":["
+               "{\"id\":256,\"content\":\"</s>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+               "{\"id\":257,\"content\":\"[THINK]\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+               "{\"id\":258,\"content\":\"[/THINK]\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}";
+        for (int extra = 259; extra < 384; ++extra) {
+          out << ",{\"id\":" << extra << ",\"content\":\"<|extra_" << extra
+              << "|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}";
+        }
+        out << "]}";
+      }
+      text::Tokenizer big_tok;
+      const bool big_ok = big_tok.load(td2.string(), err);
+      std::filesystem::remove_all(td2);
+      check(big_ok, ("NemoGate big_tok load: " + err).c_str());
+      check(big_tok.vocab_size() == 384, "NemoGate big_tok vocab == 384");
+      const int64_t smaller_model_vocab = 260;  // 5 words vs big_tok's 6 words
+      auto scv = text::ConstraintVocab::build(big_tok, smaller_model_vocab, {256});
+      auto sinner = text::compile_json_constraint(schema, false, scv, -1, err);
+      check(sinner != nullptr && sinner->vocab_size() == smaller_model_vocab, "NemoGate smaller_model_vocab inner");
+      auto sgated = fmt->content_constraint(sinner, big_tok);
+      check(sgated != nullptr && sgated != sinner && sgated->vocab_size() == smaller_model_vocab,
+            "NemoGate smaller_model_vocab wraps with cfg.vocab");
+      auto sc = sgated->start();
+      const uint64_t *sm0 = sc->allowed();
+      check(sm0 != nullptr && bit(sm0, 257) && bit(sm0, big_tok.token_id("{")) && !bit(sm0, 258),
+            "NemoGate smaller_model_vocab token 0 mask valid");
+    }
+    // Custom ConstraintSpec with unspecified vocab_size() == 0: must NOT guess tok.vocab_size().
+    {
+      struct UnsizedSpec final : core::ConstraintSpec {
+        std::shared_ptr<const core::ConstraintSpec> delegate;
+        explicit UnsizedSpec(std::shared_ptr<const core::ConstraintSpec> d) : delegate(std::move(d)) {}
+        std::unique_ptr<core::TokenConstraint> start() const override { return delegate->start(); }
+      };
+      auto unsized = std::make_shared<UnsizedSpec>(inner);
+      check(unsized->vocab_size() == 0, "custom ConstraintSpec defaults to vocab_size() == 0");
+      auto res = fmt->content_constraint(unsized, tok);
+      check(res == unsized, "NemoGate returns inner unwrapped when ConstraintSpec::vocab_size() == 0");
+    }
+
+    // Path E: if real NemoChonk Tekken v15 tokenizer is mounted, exercise full 262144-token mask too.
     if (const char *ndir = std::getenv("NEMOCHONK_TOKENIZER_DIR"); ndir && *ndir) {
       text::Tokenizer ntok;
       std::string nerr;

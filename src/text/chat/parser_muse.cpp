@@ -315,6 +315,7 @@ class MuseGateSpec final : public core::ConstraintSpec {
   std::unique_ptr<core::TokenConstraint> start() const override {
     return std::make_unique<MuseGate>(inner_->start(), tok_, ids_);
   }
+  int64_t vocab_size() const override { return inner_->vocab_size(); }
 
  private:
   std::shared_ptr<const core::ConstraintSpec> inner_;
