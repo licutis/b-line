@@ -17,7 +17,7 @@ namespace xenithium::arch::nemochonk {
 inline constexpr int kMaxMultiVerifyRows = kGpuSampleMaxRows; // 32 rows (TpGpuSampler + GDP tape + DFlash + small-MoE)
 inline constexpr int kDsaTopK = 2048;
 
-// Prototype 3 (llm-yyi.3): Slot-ID-agnostic & Option-2B-slab-agnostic per-replay descriptor for multi_graphs_
+// Slot-ID-agnostic & KV-pool-move-immune per-replay descriptor for multi_graphs_
 // (both step() n_seqs>=2 and verify()). Uploaded from host-pinned memory into S.multi_desc_d on every replay.
 // Every field is naturally aligned with zero implicit compiler padding (exact 8 x 64 B = 512 B).
 struct alignas(64) TpMultiStepDesc {
@@ -69,8 +69,17 @@ inline SegRowsProfile make_seg_rows_profile(const int *seg_rows, int n_segs) {
   return p;
 }
 
-inline uint8_t make_multi_graph_flags(bool graft_on, bool need_tape, uint32_t parity) {
-  return static_cast<uint8_t>((graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity & 1u));
+// Collapsed shape key for int4 batched ESIMD multi-slot graphs where EVERY kernel reads seg_row0/seg_rows live from
+// TpMultiStepDesc on device: encodes ONLY (n_segs, total_rows), collapsing O(r^n) own_rows partitions into ~25 keys.
+inline SegRowsProfile make_collapsed_seg_profile(int n_segs, int total_rows) {
+  SegRowsProfile p{};
+  p.n_segs = static_cast<uint8_t>(std::clamp(n_segs, 0, kMaxSlots));
+  p.seg_rows[0] = static_cast<uint8_t>(std::clamp(total_rows, 0, 255));
+  return p;
+}
+
+inline uint8_t make_multi_graph_flags(bool graft_on, bool need_tape, uint32_t parity, bool tree_mode = false) {
+  return static_cast<uint8_t>((tree_mode ? 8u : 0u) | (graft_on ? 4u : 0u) | (need_tape ? 2u : 0u) | (parity & 1u));
 }
 
 inline int parse_env_int_clamped(const char *val, int def_val, int lo, int hi) {
@@ -173,7 +182,7 @@ inline constexpr int gdp_rollback_tape_row(int r0, int sr, int accepted_n) {
   return r0 + (accepted_n - 1);
 }
 
-// Prototype 2 (llm-yyi.2): Pure-host small-M MoE overflow-splitting bin constants, tight worst-case bound,
+// Pure-host small-M MoE overflow-splitting bin constants, tight worst-case bound,
 // reference binner, and DenseL2 selection helper (shared by TpModel and standalone host tests).
 inline constexpr int kNemoMoERoutes = 10;
 inline constexpr int kSmallBinCap = 8;

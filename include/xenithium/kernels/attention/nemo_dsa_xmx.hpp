@@ -55,34 +55,34 @@ void index_scores_fp8_dec_128(sycl::queue &q, const float *query, const uint8_t 
                               int stride, const uint32_t *tree_mask_d = nullptr, int row_off = 0,
                               uint32_t *block_max = nullptr, int bm_stride = 0);
 
-// Compact slot-ID-agnostic & Option-2B-slab-agnostic grid schedule for index_scores_fp8_multi_128 (100 bytes).
-// All live per-replay slot/slab/pos/sparse fields are read from device pointers (TpMultiStepDesc on device).
+// Compact slot-ID-agnostic & KV-pool-move-immune grid schedule for index_scores_fp8_multi_128 (68 bytes).
+// All live per-replay slot/slab/pos/seg_row0/seg_rows/sparse fields are read from device pointers (TpMultiStepDesc on device).
 struct MultiIdxGrid {
   int32_t seg_kb_end[16];
-  uint8_t seg_row0[16];
-  uint8_t seg_rows[16];
   int n_segs;
 };
 static_assert(sizeof(MultiIdxGrid) <= 128, "MultiIdxGrid stays small for Level Zero args");
 
 void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
                                 uint32_t *ranks, uint32_t *block_max, const uint64_t *slot_base_tok_d,
-                                const int32_t *pos_d, const uint32_t *row_sparse_mask_d, MultiIdxGrid grid,
-                                int stride, int bm_stride);
+                                const int32_t *pos_d, const uint8_t *seg_row0_d, const uint8_t *seg_rows_d,
+                                const uint32_t *row_sparse_mask_d, MultiIdxGrid grid, int stride, int bm_stride,
+                                const uint32_t *tree_mask_d = nullptr);
 
 void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
                                 const int32_t *pos_d, const uint8_t *row_seg_d, const uint8_t *row_off_d,
-                                const uint32_t *row_sparse_mask_d, int rows, int stride, int bm_stride);
+                                const uint32_t *row_sparse_mask_d, int rows, int stride, int bm_stride,
+                                const uint32_t *tree_mask_d = nullptr);
 
 void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
                               const uint64_t *slot_base_tok_d, const int32_t *pos_d, const uint8_t *row_seg_d,
                               const uint8_t *row_off_d, const uint32_t *row_sparse_mask_d, int lh, int rows,
-                              int nsplit, float *partials, bf16 *result_bf16);
+                              int nsplit, float *partials, bf16 *result_bf16, const uint32_t *tree_mask_d = nullptr);
 
 void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
                             const uint64_t *slot_base_tok_d, const int32_t *pos_d, const uint8_t *row_seg_d,
                             const uint8_t *row_off_d, const uint32_t *row_sparse_mask_d, int lh, int rows,
-                            int nsplit, float *partials, bf16 *result_bf16);
+                            int nsplit, float *partials, bf16 *result_bf16, const uint32_t *tree_mask_d = nullptr);
 
 void index_scores_fp8_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
                           uint32_t *ranks, uint32_t *block_max, int pos_imm, int rows, int stride, int bm_stride);

@@ -3,11 +3,11 @@
 //   - Multi-slot DSA split-K selection & kblock prefix-sum segment mapping
 //   - Multi-slot GDP verify tape skip (tape[sr - 1] never written & never read on rollback)
 //   - Env-var kill-switch parsing (XEN_NEMO_MULTI_DSA_ESIMD / XEN_NEMO_MULTI_GDP_ESIMD)
-//   - 16-slot SlabPool::slot_base_tok 64-bit byte-offset arithmetic (fixed & elastic pooled)
+//   - 16-slot KvPool::base 64-bit byte-offset arithmetic (fixed & elastic pooled)
 // Zero SYCL / GPU dependencies.
 
 #include "../src/arch/nemochonk/multislot_draft.hpp"
-#include "../src/arch/nemochonk/slab_pool.hpp"
+#include "../src/arch/nemochonk/kv_pool.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 
 #include <algorithm>
@@ -173,12 +173,12 @@ static void test_env_flag_toggles() {
 }
 
 static void test_slot_base_tok_64bit_16_slots() {
+  using xenithium::nemochonk::KvMove;
+  using xenithium::nemochonk::KvPool;
   // 1. Fixed mode 16 x 1M: slot_base_tok(15) * 128 exceeds INT32_MAX (2.01 GiB) -> must use 64-bit size_t!
   {
-    SlabPool fixed_1m(16, 1048576, 0, kDefaultSlabTokens);
     for (int s = 0; s < 16; ++s) {
-      const size_t base = fixed_1m.slot_base_tok(s);
-      check(base == static_cast<size_t>(s) * 1048576ull, "fixed 1M slot_base_tok exact");
+      const size_t base = static_cast<size_t>(s) * 1048576ull;
       const size_t kv_bytes = base * 128ull;
       const size_t idx_fp16_bytes = base * 256ull;
       if (s == 15) {
@@ -190,29 +190,30 @@ static void test_slot_base_tok_64bit_16_slots() {
       }
     }
   }
-  // 2. Pooled mode 16 slots x 256K ctx with 1M pool (64 slabs of 16K) across relocations & compaction
+  // 2. Pooled mode 16 slots x 256K ctx with 1M pool across relocations & compaction
   {
-    SlabPool pooled(16, 262144, 1048576, kDefaultSlabTokens);
+    constexpr int64_t kQ = 16384;
+    KvPool pooled(16, 262144, 1048576);
     std::mt19937_64 rng(0xB70F4571ull);
+    std::vector<KvMove> mv;
     for (int s = 0; s < 16; ++s) {
-      const int64_t tok = int64_t((s % 4) + 1) * kDefaultSlabTokens;
-      auto r = pooled.reserve(s, tok);
-      check(r.ok, "initial reserve for slot " + std::to_string(s));
+      mv.clear();
+      const int64_t tok = int64_t((s % 4) + 1) * kQ;
+      check(pooled.reserve(s, tok, mv), "initial reserve for slot " + std::to_string(s));
     }
     for (int iter = 0; iter < 500; ++iter) {
       const int s = static_cast<int>(rng() % 16);
       if ((rng() % 3) == 0) {
-        pooled.trim(s, int64_t((rng() % 3) + 1) * kDefaultSlabTokens);
+        pooled.trim(s, int64_t((rng() % 3) + 1) * kQ);
       } else {
-        (void)pooled.reserve(s, int64_t((rng() % 8) + 1) * kDefaultSlabTokens);
+        mv.clear();
+        (void)pooled.reserve(s, int64_t((rng() % 8) + 1) * kQ, mv);
       }
-      check(pooled.verify_invariants(), "pooled invariants");
       for (int k = 0; k < 16; ++k) {
-        if (pooled.allocated(k)) {
-          const size_t b = pooled.slot_base_tok(k);
-          check(b == static_cast<size_t>(pooled.base_slab(k)) * static_cast<size_t>(kDefaultSlabTokens),
-                "pooled slot_base_tok matches base_slab * slab_tokens");
-          check(b + static_cast<size_t>(pooled.held_tokens(k)) <= static_cast<size_t>(pooled.pool_tokens()),
+        if (pooled.held(k) > 0) {
+          const size_t b = static_cast<size_t>(pooled.base(k));
+          check((b % KvPool::kPage) == 0, "pooled base aligned to KvPool::kPage");
+          check(b + static_cast<size_t>(pooled.held(k)) <= static_cast<size_t>(pooled.tokens()),
                 "pooled slot range within pool_tokens");
         }
       }

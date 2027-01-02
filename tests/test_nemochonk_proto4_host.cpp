@@ -1,4 +1,4 @@
-// Pure-CPU host unit tests for Prototype 4 (llm-yyi.4): P2P Kernel Wins
+// Pure-CPU host unit tests for P2P Kernel Wins:
 //   - kWireLocalSlots gating across Peer / Host / Topo / TP2 / TP4-hybrid topologies & XEN_WIRE_LOCAL_SLOTS
 //   - 3840-col kMoeArN alignment, mailbox sizing, parity disjointness (rows=1..32, cols=3072/3840)
 //   - Bit-exact INT8-g32 exchange quantization/dequantization symmetry & bf16 rounding invariance across chunk sizes

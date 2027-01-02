@@ -1656,12 +1656,12 @@ void run_gdp_kernels(sycl::queue &q, int rows, const float *qkvg, const float *a
 //   Kernel 2: Fused 2-col/thread ESIMD state recurrence (bit-exact esimd_dot128_sg16) + optional state_tape (skipping j == sr-1)
 //             + gate + in-SLM per-head RMSNorm -> result_bf16 directly.
 // Slot-ID-agnostic: reads seg_slot/seg_row0/seg_rows live from device descriptor `desc` (8 B pointer, zero by-value alloca).
-template <int LH, bool WriteTape>
+template <int LH, bool WriteTape, bool TreeMode = false>
 void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_in, const float *conv_w,
                             const float *a, const float *dt, const float *norm, float *history_base,
                             float *state_base, float *hist_tape, float *state_tape, float *cout, float *decay,
                             float *beta, bf16 *result_bf16, const arch::nemochonk::TpMultiStepDesc *desc,
-                            int rows, int n_segs) {
+                            int rows, int n_segs, const int32_t *tree_parent_d = nullptr) {
   constexpr int q_w = LH * kGdpKey;
   constexpr int v_w = LH * kGdpVal;
   constexpr int ch = (1 + kGdpUpdates) * q_w + kGdpUpdates * v_w;
@@ -1705,12 +1705,28 @@ void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_i
       return;
     const int i = cg * 128 + lane;
     float *h = history_base + size_t(sl) * hist_sz;
-    float h0 = h[i], h1 = h[ch + i], h2 = h[2 * ch + i];
+    const float init_h0 = h[i], init_h1 = h[ch + i], init_h2 = h[2 * ch + i];
+    float h0 = init_h0, h1 = init_h1, h2 = init_h2;
     const float *cw = conv_w + size_t(i) * 4;
     const auto grp = it.get_group();
     const bool do_l2 = (cg < kQkGroups);
     for (int j = 0; j < sr; ++j) {
       const int r = r0 + j;
+      if constexpr (TreeMode) {
+        const int pr = tree_parent_d[r];
+        if (j > 0 && pr != j - 1) {
+          if (pr < 0) {
+            h0 = init_h0;
+            h1 = init_h1;
+            h2 = init_h2;
+          } else {
+            const float *htp = hist_tape + size_t(r0 + pr) * hist_sz;
+            h0 = htp[i];
+            h1 = htp[ch + i];
+            h2 = htp[2 * ch + i];
+          }
+        }
+      }
       const float cur = qkvg[size_t(r) * stride_qkvg + i];
       const float sv = h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + cur * cw[3];
       float out_v = sv * dev_sigmoid(sv);
@@ -1762,6 +1778,17 @@ void k_gdp_fused_multi_impl(sycl::queue &q, const float *qkvg, const float *ab_i
     const float nw1 = norm[col1];
     for (int j = 0; j < sr; ++j) {
       const int r = r0 + j;
+      if constexpr (TreeMode) {
+        const int pr = tree_parent_d[r];
+        if (j > 0 && pr != j - 1) {
+          const float *sp_src0 = (pr < 0) ? sp0 : (state_tape + size_t(r0 + pr) * state_sz + size_t(col0) * kGdpKey);
+          const float *sp_src1 = (pr < 0) ? sp1 : (state_tape + size_t(r0 + pr) * state_sz + size_t(col1) * kGdpKey);
+          a0_lo = esimd::block_load<float, 64>(sp_src0);
+          a0_hi = esimd::block_load<float, 64>(sp_src0 + 64);
+          a1_lo = esimd::block_load<float, 64>(sp_src1);
+          a1_hi = esimd::block_load<float, 64>(sp_src1 + 64);
+        }
+      }
       const float dec = decay[size_t(r) * LH + h];
       a0_lo *= dec; a0_hi *= dec;
       a1_lo *= dec; a1_hi *= dec;
@@ -2278,11 +2305,17 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
                              const float *a, const float *dt, const float *norm, float *history_base,
                              float *state_base, float *hist_tape, float *state_tape, float *cout, float *decay,
                              float *beta, float *result, bf16 *result_bf16,
-                             const arch::nemochonk::TpMultiStepDesc *desc, int rows, int n_segs) {
+                             const arch::nemochonk::TpMultiStepDesc *desc, int rows, int n_segs,
+                             const int32_t *tree_parent_d = nullptr) {
   static const bool use_multi_gdp_esimd = env_flag("XEN_NEMO_MULTI_GDP_ESIMD", true);
   if (use_multi_gdp_esimd) {
-    k_gdp_fused_multi_impl<LH, true>(q, qkvg, ab_in, conv_w, a, dt, norm, history_base, state_base, hist_tape,
-                                     state_tape, cout, decay, beta, result_bf16, desc, rows, n_segs);
+    if (tree_parent_d)
+      k_gdp_fused_multi_impl<LH, true, true>(q, qkvg, ab_in, conv_w, a, dt, norm, history_base, state_base, hist_tape,
+                                             state_tape, cout, decay, beta, result_bf16, desc, rows, n_segs,
+                                             tree_parent_d);
+    else
+      k_gdp_fused_multi_impl<LH, true, false>(q, qkvg, ab_in, conv_w, a, dt, norm, history_base, state_base, hist_tape,
+                                              state_tape, cout, decay, beta, result_bf16, desc, rows, n_segs);
     return;
   }
   constexpr int q_w = LH * kGdpKey;
@@ -2303,10 +2336,22 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
     const int sr = static_cast<int>(desc->seg_rows[seg]);
     if (sr <= 0) return;
     float *h = history_base + size_t(sl) * hist_sz;
-    float h0 = h[i], h1 = h[ch + i], h2 = h[2 * ch + i];
+    const float init_h0 = h[i], init_h1 = h[ch + i], init_h2 = h[2 * ch + i];
+    float h0 = init_h0, h1 = init_h1, h2 = init_h2;
     const float *cw = conv_w + size_t(i) * 4;
     for (int j = 0; j < sr; ++j) {
       const int r = r0 + j;
+      if (tree_parent_d && j > 0) {
+        const int pr = tree_parent_d[r];
+        if (pr != j - 1) {
+          if (pr < 0) {
+            h0 = init_h0; h1 = init_h1; h2 = init_h2;
+          } else {
+            const float *htp = hist_tape + size_t(r0 + pr) * hist_sz;
+            h0 = htp[i]; h1 = htp[ch + i]; h2 = htp[2 * ch + i];
+          }
+        }
+      }
       const float cur = qkvg[size_t(r) * stride_qkvg + i];
       const float s = h0 * cw[0] + h1 * cw[1] + h2 * cw[2] + cur * cw[3];
       cout[size_t(r) * ch + i] = s * dev_sigmoid(s);
@@ -2370,6 +2415,16 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
                      acc[k] = sp[k * lanes];
                    for (int j = 0; j < sr; ++j) {
                      const int r = r0 + j;
+                     if (tree_parent_d && j > 0) {
+                       const int pr = tree_parent_d[r];
+                       if (pr != j - 1) {
+                         const float *src_p =
+                             (pr < 0) ? sp : (state_tape + size_t(r0 + pr) * state_sz + size_t(col) * kGdpKey + lane);
+#pragma unroll
+                         for (int k = 0; k < span; ++k)
+                           acc[k] = src_p[k * lanes];
+                       }
+                     }
                      const float dec = decay[size_t(r) * LH + h];
 #pragma unroll
                      for (int k = 0; k < span; ++k)
@@ -2421,6 +2476,13 @@ struct TpTreeMeta16 {
   int32_t parent[kMaxTreeVerifyRows];
   uint32_t mask[kMaxTreeVerifyRows];
 };
+
+// Host-pinned device upload staging for multi-slot tree-verify metadata (up to 32 flat rows, <=16 rows/segment).
+struct alignas(64) TpTreeMeta32 {
+  int32_t parent[arch::nemochonk::kMaxMultiVerifyRows];
+  uint32_t mask[arch::nemochonk::kMaxMultiVerifyRows];
+};
+static_assert(sizeof(TpTreeMeta32) == 256, "TpTreeMeta32 exact 4-cache-line layout");
 
 void k_set_tree_meta(sycl::queue &q, int32_t *parent_d, uint32_t *mask_d, TpTreeMeta16 meta, int rows) {
   q.single_task([=]() {
@@ -6252,6 +6314,7 @@ class TpModel final : public TpStepModel {
   uint16_t *emb_host_pinned_ = nullptr; // Fabric host-pinned [batch_][kDim]
   int32_t *pos_host_pinned_ = nullptr;  // Fabric host-pinned [4]
   arch::nemochonk::TpMultiStepDesc *multi_desc_host_pinned_ = nullptr; // Fabric host-pinned [1] (512 B)
+  TpTreeMeta32 *tree_meta_host_pinned_ = nullptr;                      // Fabric host-pinned [1] (256 B)
   std::deque<CardState> cs_;
   std::unique_ptr<arch::HeadCands> cands_;
   std::unique_ptr<sycl::queue> vision_q_;
@@ -6295,23 +6358,26 @@ class TpModel final : public TpStepModel {
   std::vector<arch::DFlash::Lend> df_lend_;
   int dflash_depth_ = 0;
   bool dflash_tree_on_ = false;
+  int tree_seqs_ = 1; // steps of up to this many chats draft trees (XEN_NEMO_TREE_SEQS)
   std::vector<std::vector<int>> tree_parents_;
   bool verify_is_tree_ = false;
-  std::array<int32_t, kMaxTreeVerifyRows> tree_parent_h_{};
-  std::array<uint32_t, kMaxTreeVerifyRows> tree_mask_h_{};
-  std::array<int, kMaxTreeVerifyRows> tree_depth_h_{};
+  std::array<int32_t, arch::nemochonk::kMaxMultiVerifyRows> tree_parent_h_{};
+  std::array<uint32_t, arch::nemochonk::kMaxMultiVerifyRows> tree_mask_h_{};
+  std::array<int, arch::nemochonk::kMaxMultiVerifyRows> tree_depth_h_{};
   uint32_t dflash_pf_par_ = 0;
   double dflash_ms_total_ = 0.0;
   int dflash_passes_ = 0;
   uint32_t parity_ = 0;
   std::map<GraphKey, GraphEntry> graphs_;
   std::map<MultiGraphKey, GraphEntry> multi_graphs_;
+  std::map<MultiGraphKey, uint32_t> multi_graph_hits_;
   std::vector<sycl::event> multi_stage_evs_;
   bool multi_graphs_on_ = true;
   bool multi_step_graphs_on_ = true;
   bool graph_drain_replay_ = true;
   uint64_t multi_graph_tick_ = 0;
   int multi_graph_cap_ = 32;
+  int multi_graph_min_hits_ = 2;
 
   int dflash_row_cap() const {
     return (num_slots_ > 1 && multi_draft_cap_ > 0)
@@ -6922,9 +6988,9 @@ class TpModel final : public TpStepModel {
     if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_out += t1 - pt0; }
   }
 
-  // Multi-slot batched DSA branch (100% slot-ID-agnostic & Option-2B-slab-agnostic via S.multi_desc_d)
+  // Multi-slot batched DSA branch (100% slot-ID-agnostic & KV-pool-move-immune via S.multi_desc_d)
   void submit_dsa_branch_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool graph_mode,
-                               uint64_t seg_buckets_sig, uint16_t sparse_mask) {
+                               uint64_t seg_buckets_sig, uint16_t sparse_mask, bool tree_mode = false) {
     auto &q = *S.q;
     const int lh = kDsaHeadsTotal / C_;
     const int rows = smap.count;
@@ -6983,8 +7049,6 @@ class TpModel final : public TpStepModel {
         const int r0 = smap.seg_row0[sg];
         const int sr = smap.seg_rows[sg];
         const int p0 = smap.pos[r0];
-        idx_grid.seg_row0[sg] = static_cast<uint8_t>(r0);
-        idx_grid.seg_rows[sg] = static_cast<uint8_t>(sr);
         const int seg_bucket = arch::nemochonk::unpack_seg_bucket(seg_buckets_sig, sg, ctx_);
         const bool seg_any_sparse = graph_mode ? (seg_bucket > 0) : ((p0 + sr - 1) >= kDsaTop);
         if (seg_any_sparse) {
@@ -6999,14 +7063,16 @@ class TpModel final : public TpStepModel {
       k_int4_kv_append_multi(q, b.int4_kv, S.dsa_kv, S.dsa_kv + kDsaDim, S.multi_desc_d, rows, 2 * kDsaDim);
       k_layer_norm_fp8_multi(q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, S.multi_desc_d, rows);
 
+      const uint32_t *tm_d = tree_mode ? S.tree_mask_d : nullptr;
       if (any_sparse) {
         const int bm_stride = (ctx_ + 15) / 16;
         kernels::nemo_dsa::index_scores_fp8_multi_128(
             q, S.dsa_idx_q, b.index_keys_fp8, S.dsa_hw, S.dsa_ranks, S.dsa_bm, S.multi_desc_d->slot_base_tok,
-            S.multi_desc_d->pos, &S.multi_desc_d->row_sparse_mask, idx_grid, ctx_, bm_stride);
+            S.multi_desc_d->pos, S.multi_desc_d->seg_row0, S.multi_desc_d->seg_rows, &S.multi_desc_d->row_sparse_mask,
+            idx_grid, ctx_, bm_stride, tm_d);
         kernels::nemo_dsa::select_tokens_bm_multi_128(
             q, S.dsa_ranks, S.dsa_bm, S.dsa_sel, S.multi_desc_d->pos, S.multi_desc_d->row_seg,
-            S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, rows, ctx_, bm_stride);
+            S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, rows, ctx_, bm_stride, tm_d);
       }
 
       const kernels::nemo_dsa::KvView kv_view{
@@ -7018,37 +7084,38 @@ class TpModel final : public TpStepModel {
         kernels::nemo_dsa::attend_i4_bf16_multi_128(
             q, S.dsa_q, kv_view, S.dsa_sel, S.multi_desc_d->slot_base_tok, S.multi_desc_d->pos,
             S.multi_desc_d->row_seg, S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, lh, rows, ns,
-            S.dsa_partials, S.dsa_res_bf16);
+            S.dsa_partials, S.dsa_res_bf16, tm_d);
       else
         kernels::nemo_dsa::attend_i4_s8_multi_128(
             q, S.dsa_q, kv_view, S.dsa_sel, S.multi_desc_d->slot_base_tok, S.multi_desc_d->pos,
             S.multi_desc_d->row_seg, S.multi_desc_d->row_off, &S.multi_desc_d->row_sparse_mask, lh, rows, ns,
-            S.dsa_partials, S.dsa_res_bf16);
+            S.dsa_partials, S.dsa_res_bf16, tm_d);
       run_mat_bf16(S, b.attn_output, S.dsa_res_bf16, S.part, rows, false);
       return;
     }
 
     auto dispatch_attend_seg = [&](size_t base_off, const uint64_t *base_off_d, const float *qptr, const int32_t *sel,
-                                   const int32_t *pos_ptr, int pos_val, int segs, int n_rows, bf16 *res_ptr) {
+                                   const int32_t *pos_ptr, int pos_val, int segs, int n_rows, bf16 *res_ptr,
+                                   const uint32_t *tm, int row_off) {
       if (kv_mode_ == arch::nemochonk::KvMode::int4) {
         auto kv = base_off_d ? b.int4_kv.slice_dev(base_off_d) : b.int4_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         else if (C_ == 2) {
-          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-        } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+        } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
       } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
         auto kv = base_off_d ? b.packed_kv.slice_dev(base_off_d) : b.packed_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         else if (C_ == 2) {
-          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-        } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+          if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+          else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+        } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
       } else {
         auto kv = base_off_d ? b.half_kv.slice_dev(base_off_d) : b.half_kv.slice(base_off);
-        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-        else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
+        if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+        else if (C_ == 2) k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
+        else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
       }
     };
 
@@ -7082,6 +7149,7 @@ class TpModel final : public TpStepModel {
                                 bo_d);
       }
 
+      const uint32_t *seg_tm = tree_mode ? (S.tree_mask_d + r0) : nullptr;
       if (graph_mode) {
         const int seg_bucket = arch::nemochonk::unpack_seg_bucket(seg_buckets_sig, sg, ctx_);
         const bool seg_sparse = (seg_bucket > 0) || (((sparse_mask >> sg) & 1u) != 0);
@@ -7090,17 +7158,17 @@ class TpModel final : public TpStepModel {
         if (seg_sparse) {
           if (kv_mode_ == arch::nemochonk::KvMode::int4) {
             k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim, b.index_keys_fp8,
-                                 S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_, nullptr,
+                                 S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_, seg_tm,
                                  0, bo_d);
           } else {
             k_index_scores_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim, b.index_keys,
-                             S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_, nullptr, 0,
+                             S.dsa_hw + size_t(r0) * kIdxHeads, S.dsa_ranks, pd, 0, seg_bucket, sr, ctx_, seg_tm, 0,
                              bo_d);
           }
           k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, pd, 0, sr, ctx_);
-          dispatch_attend_seg(0, bo_d, qptr, S.dsa_sel, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
+          dispatch_attend_seg(0, bo_d, qptr, S.dsa_sel, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr, seg_tm, 0);
         } else {
-          dispatch_attend_seg(0, bo_d, qptr, nullptr, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr);
+          dispatch_attend_seg(0, bo_d, qptr, nullptr, pd, 0, kDsaTop / kDsaSeg, sr, res_ptr, seg_tm, 0);
         }
       } else {
         for (int j = 0; j < sr;) {
@@ -7113,18 +7181,19 @@ class TpModel final : public TpStepModel {
             if (kv_mode_ == arch::nemochonk::KvMode::int4) {
               k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(row_base) * kIdxHeads * kIdxDim,
                                    b.index_keys_fp8 + base_off * kIdxDim, S.dsa_hw + size_t(row_base) * kIdxHeads,
-                                   S.dsa_ranks, nullptr, start, 0, n, ctx_);
+                                   S.dsa_ranks, nullptr, start, 0, n, ctx_, seg_tm, j);
             } else {
               k_index_scores_d(q, S.dsa_idx_q + size_t(row_base) * kIdxHeads * kIdxDim,
                                b.index_keys + base_off * kIdxDim, S.dsa_hw + size_t(row_base) * kIdxHeads, S.dsa_ranks,
-                               nullptr, start, 0, n, ctx_);
+                               nullptr, start, 0, n, ctx_, seg_tm, j);
             }
             k_select_tokens_d(q, S.dsa_ranks, S.dsa_sel, nullptr, start, n, ctx_);
           }
           const int segs = sparse ? (kDsaTop / kDsaSeg) : (start / kDsaSeg + 1);
           const float *qptr = S.dsa_q + size_t(row_base) * lh * kDsaDim;
           bf16 *res_ptr = S.dsa_res_bf16 + size_t(row_base) * lh * kDsaDim;
-          dispatch_attend_seg(base_off, nullptr, qptr, sparse ? S.dsa_sel : nullptr, nullptr, start, segs, n, res_ptr);
+          dispatch_attend_seg(base_off, nullptr, qptr, sparse ? S.dsa_sel : nullptr, nullptr, start, segs, n, res_ptr,
+                              seg_tm, j);
           j += n;
         }
       }
@@ -7189,7 +7258,8 @@ class TpModel final : public TpStepModel {
   }
 
   void submit_card_block_multi(CardState &S, TpBlock &b, const TpSlotMap &smap, bool pre_read_done,
-                               bool gdp_verify_tape, bool graph_mode, uint64_t seg_buckets_sig, uint16_t sparse_mask) {
+                               bool gdp_verify_tape, bool graph_mode, uint64_t seg_buckets_sig, uint16_t sparse_mask,
+                               bool tree_mode = false) {
     auto &q = *S.q;
     const int rows = smap.count;
     if (!pre_read_done) {
@@ -7204,18 +7274,19 @@ class TpModel final : public TpStepModel {
       run_mat_bf16(S, b.gdp_qkvg, S.x_bf16, S.gdp_qkvg, rows, false);
       run_mat_bf16(S, b.ssm_ab, S.x_bf16, S.gdp_ab, rows, false);
       if (gdp_verify_tape) {
+        const int32_t *tp_d = tree_mode ? S.tree_parent_d : nullptr;
         if (C_ == 1)
           k_gdp_verify_tape_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
                                       b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
-                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs);
+                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs, tp_d);
         else if (C_ == 2)
           k_gdp_verify_tape_multi<12>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
                                       b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
-                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs);
+                                      S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs, tp_d);
         else
           k_gdp_verify_tape_multi<6>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
                                      b.gdp_state, b.gdp_hist_tape, b.gdp_state_tape, S.gdp_cout, S.gdp_decay,
-                                     S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs);
+                                     S.gdp_beta, S.gdp_res, S.gdp_res_bf16, S.multi_desc_d, rows, smap.n_segs, tp_d);
       } else {
         if (C_ == 1)
           k_gdp_step_multi<24>(q, S.gdp_qkvg, S.gdp_ab, b.ssm_conv, b.ssm_a, b.ssm_dt, b.ssm_norm, b.gdp_history,
@@ -7232,7 +7303,7 @@ class TpModel final : public TpStepModel {
       }
       run_mat_bf16(S, b.attn_output, S.gdp_res_bf16, S.part, rows, false);
     } else {
-      submit_dsa_branch_multi(S, b, smap, graph_mode, seg_buckets_sig, sparse_mask);
+      submit_dsa_branch_multi(S, b, smap, graph_mode, seg_buckets_sig, sparse_mask, tree_mode);
     }
   }
 
@@ -7553,7 +7624,8 @@ class TpModel final : public TpStepModel {
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
                            int head_row_off, bool gdp_verify_tape, const TpSlotMap *smap, uint16_t sparse_mask = 0,
-                           int layer_lo = 0, int layer_hi = 40, uint64_t seg_buckets_sig = 0) {
+                           int layer_lo = 0, int layer_hi = 40, uint64_t seg_buckets_sig = 0,
+                           bool tree_mode = false) {
     in_graph_ = graph_mode;
     if (graph_mode && layer_lo == 0) {
       for (int c = 0; c < C_; ++c) {
@@ -7561,6 +7633,10 @@ class TpModel final : public TpStepModel {
         if (smap) {
           S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(rows) * kDim * sizeof(uint16_t));
           S.q->memcpy(S.multi_desc_d, multi_desc_host_pinned_, sizeof(arch::nemochonk::TpMultiStepDesc));
+          if (tree_mode) {
+            S.q->memcpy(S.tree_parent_d, tree_meta_host_pinned_->parent, size_t(rows) * sizeof(int32_t));
+            S.q->memcpy(S.tree_mask_d, tree_meta_host_pinned_->mask, size_t(rows) * sizeof(uint32_t));
+          }
         }
         k_unpack_emb(*S.q, S.emb_d, S.streams, rows);
       }
@@ -7589,7 +7665,8 @@ class TpModel final : public TpStepModel {
       for (int c = 0; c < C_; ++c) {
         if (smap)
           submit_card_block_multi(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
-                                  *smap, pre_read_done, gdp_verify_tape, graph_mode, seg_buckets_sig, sparse_mask);
+                                  *smap, pre_read_done, gdp_verify_tape, graph_mode, seg_buckets_sig, sparse_mask,
+                                  tree_mode);
         else
           submit_card_block(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
                             slot, pos, rows, prefill, graph_mode, idx_bucket, pre_read_done, gdp_verify_tape);
@@ -9181,8 +9258,8 @@ public:
 
       S.pos_d = S.alloc<int32_t>(arch::nemochonk::kMaxSlots);
       S.multi_desc_d = S.alloc<arch::nemochonk::TpMultiStepDesc>(1);
-      S.tree_parent_d = S.alloc<int32_t>(kMaxTreeVerifyRows);
-      S.tree_mask_d = S.alloc<uint32_t>(kMaxTreeVerifyRows);
+      S.tree_parent_d = S.alloc<int32_t>(arch::nemochonk::kMaxMultiVerifyRows);
+      S.tree_mask_d = S.alloc<uint32_t>(arch::nemochonk::kMaxMultiVerifyRows);
       build_tree_masks(nullptr, kMaxTreeVerifyRows, tree_parent_h_.data(), tree_mask_h_.data(), tree_depth_h_.data());
       S.q->memcpy(S.tree_parent_d, tree_parent_h_.data(), kMaxTreeVerifyRows * sizeof(int32_t));
       S.q->memcpy(S.tree_mask_d, tree_mask_h_.data(), kMaxTreeVerifyRows * sizeof(uint32_t));
@@ -9493,6 +9570,8 @@ public:
     multi_desc_host_pinned_ =
         static_cast<arch::nemochonk::TpMultiStepDesc *>(fab_->alloc_host(sizeof(arch::nemochonk::TpMultiStepDesc)));
     ensure(multi_desc_host_pinned_ != nullptr, "pinned multi_desc host staging alloc_host failed");
+    tree_meta_host_pinned_ = static_cast<TpTreeMeta32 *>(fab_->alloc_host(sizeof(TpTreeMeta32)));
+    ensure(tree_meta_host_pinned_ != nullptr, "pinned tree_meta host staging alloc_host failed");
 
     cap_tap_of_.fill(-1);
     for (int j = 0; j < 5; ++j)
@@ -9512,6 +9591,7 @@ public:
       multi_step_graphs_on_ = multi_graphs_on_ && env_flag("XEN_NEMO_MULTI_STEP_GRAPHS", true);
       graph_drain_replay_ = env_flag("XEN_NEMO_GRAPH_DRAIN_REPLAY", true);
       multi_graph_cap_ = env_int("XEN_NEMO_MULTI_GRAPH_CAP", 32, 4, 128);
+      multi_graph_min_hits_ = env_int("XEN_NEMO_MULTI_GRAPH_MIN_HITS", 2, 1, 16);
     }
 
     if (!cfg.dflash_dir.empty()) {
@@ -9542,7 +9622,10 @@ public:
       dop.conf_cut = eff_cut;
       dop.tree = dflash_tree_on_ ? std::clamp(cfg.dflash_tree, 1, kMaxTreeVerifyRows - 1) : 0;
       dop.tree_cut = dflash_tree_on_ ? eff_cut : 0.0;
-      dop.tree_seqs = 1;
+      tree_seqs_ = (dflash_tree_on_ && multi_draft_cap_ > 0)
+                       ? env_int("XEN_NEMO_TREE_SEQS", 4, 1, arch::nemochonk::kMaxSlots)
+                       : 1;
+      dop.tree_seqs = tree_seqs_;
       if (dflash_tree_on_ && C_ <= 2 && !has_iq_experts)
         dop.tree_temp = 1.5; // v1.4.4 TP2/TP1 MXFP4 wide-tree optimum (T=1.0 +6..9 tok/s; override via XEN_DFLASH_TREE_TEMP)
       if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
@@ -9764,6 +9847,7 @@ public:
       if (emb_host_pinned_) { fab_->release(emb_host_pinned_); emb_host_pinned_ = nullptr; }
       if (pos_host_pinned_) { fab_->release(pos_host_pinned_); pos_host_pinned_ = nullptr; }
       if (multi_desc_host_pinned_) { fab_->release(multi_desc_host_pinned_); multi_desc_host_pinned_ = nullptr; }
+      if (tree_meta_host_pinned_) { fab_->release(tree_meta_host_pinned_); tree_meta_host_pinned_ = nullptr; }
     }
   }
 
@@ -10092,10 +10176,11 @@ public:
     logits(1, row);
   }
 
-  // Unified slot-ID-agnostic & Option-2B-slab-agnostic multi-slot execution (graph-captured or eager).
+  // Unified slot-ID-agnostic & KV-pool-move-immune multi-slot execution (graph-captured or eager).
   // Shared by BOTH step() (n_seqs >= 2, need_tape=false, allow_graph=multi_step_graphs_on_)
-  // AND verify() (n_seqs >= 2, need_tape=(total_rows > n_seqs), allow_graph=true).
-  void run_multi_graphed_or_eager(const TpSlotMap &smap, const int32_t *tokens, bool need_tape, bool allow_graph) {
+  // AND verify() (n_seqs >= 2, need_tape=(total_rows > n_seqs), allow_graph=true, optional tree_mode).
+  void run_multi_graphed_or_eager(const TpSlotMap &smap, const int32_t *tokens, bool need_tape, bool allow_graph,
+                                  bool tree_mode = false) {
     const int n_seqs = smap.n_segs;
     const int total_rows = smap.count;
     bool boundary_any = false;
@@ -10123,7 +10208,7 @@ public:
         (!engram_graft_ || engram_graft_->alpha() == 0.0f || total_rows <= engram_graft_->max_rows());
     const bool try_graph = allow_graph && multi_graphs_on_ && !boundary_any && !cap_on_ && graft_fits;
 
-    // Synchronize before mutating host-pinned staging (emb_host_pinned_ & multi_desc_host_pinned_):
+    // Synchronize before mutating host-pinned staging (emb_host_pinned_, multi_desc_host_pinned_, tree_meta_host_pinned_):
     // - When graph_drain_replay_ is ON (default, oneAPI 2026.2 linear_stream.h guard), drain all card queues so
     //   prior async rollback/work is finished and Level Zero wait-list length stays strictly 0 on ext_oneapi_graph().
     // - When !try_graph or !graph_drain_replay_, wait on pending H2D staging events (multi_stage_evs_) so eager,
@@ -10136,7 +10221,7 @@ public:
       wait_multi_stage_evs();
     }
 
-    // Stage embeddings and live 512 B TpMultiStepDesc in host-pinned RAM.
+    // Stage embeddings, live 512 B TpMultiStepDesc, and optional 256 B TpTreeMeta32 in host-pinned RAM.
     stage_tokens_host(tokens, total_rows);
     {
       auto &d = *multi_desc_host_pinned_;
@@ -10162,16 +10247,31 @@ public:
           d.row_off[r] = static_cast<uint8_t>(j);
         }
       }
+      if (tree_mode) {
+        std::memcpy(tree_meta_host_pinned_->parent, tree_parent_h_.data(), size_t(total_rows) * sizeof(int32_t));
+        std::memcpy(tree_meta_host_pinned_->mask, tree_mask_h_.data(), size_t(total_rows) * sizeof(uint32_t));
+      }
     }
 
     bool replayed = false;
     if (try_graph) {
       const bool graft_on = (engram_graft_ != nullptr && engram_graft_->alpha() != 0.0f);
-      const auto prof = arch::nemochonk::make_seg_rows_profile(smap.seg_rows, n_seqs);
-      const uint8_t flags = arch::nemochonk::make_multi_graph_flags(graft_on, need_tape, parity_);
+      static const bool use_multi_dsa_esimd = env_flag("XEN_NEMO_MULTI_DSA_ESIMD", true);
+      const bool collapsed_key = (kv_mode_ == arch::nemochonk::KvMode::int4 && use_multi_dsa_esimd);
+      const auto prof = collapsed_key ? arch::nemochonk::make_collapsed_seg_profile(n_seqs, total_rows)
+                                      : arch::nemochonk::make_seg_rows_profile(smap.seg_rows, n_seqs);
+      const uint8_t flags = arch::nemochonk::make_multi_graph_flags(graft_on, need_tape, parity_, tree_mode);
       const MultiGraphKey mkey{prof, seg_buckets_sig, flags};
+      const int min_hits = (tree_mode || own_rows(n_seqs)) ? multi_graph_min_hits_ : 1;
       auto git = multi_graphs_.find(mkey);
-      if (git == multi_graphs_.end()) {
+      bool record_now = (git == multi_graphs_.end());
+      if (record_now && min_hits > 1) {
+        if (multi_graph_hits_.size() >= 1024 && multi_graph_hits_.find(mkey) == multi_graph_hits_.end())
+          multi_graph_hits_.clear();
+        if (++multi_graph_hits_[mkey] < static_cast<uint32_t>(min_hits))
+          record_now = false;
+      }
+      if (record_now) {
         namespace sx = sycl::ext::oneapi::experimental;
         const uint32_t par0 = parity_;
         std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
@@ -10190,20 +10290,20 @@ public:
             for (int c = 0; c < C_; ++c)
               gs0[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
             run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/false,
-                                -1, need_tape, &smap, sparse_mask, 0, 1, seg_buckets_sig);
+                                -1, need_tape, &smap, sparse_mask, 0, 1, seg_buckets_sig, tree_mode);
             for (int c = 0; c < C_; ++c)
               gs0[static_cast<size_t>(c)].end_recording();
             for (int c = 0; c < C_; ++c)
               gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
             run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/true,
-                                -1, need_tape, &smap, sparse_mask, 1, 40, seg_buckets_sig);
+                                -1, need_tape, &smap, sparse_mask, 1, 40, seg_buckets_sig, tree_mode);
             for (int c = 0; c < C_; ++c)
               gs[static_cast<size_t>(c)].end_recording();
           } else {
             for (int c = 0; c < C_; ++c)
               gs[static_cast<size_t>(c)].begin_recording(*cs_[static_cast<size_t>(c)].q);
             run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/true, 0, /*run_head=*/true,
-                                -1, need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig);
+                                -1, need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig, tree_mode);
             for (int c = 0; c < C_; ++c)
               gs[static_cast<size_t>(c)].end_recording();
           }
@@ -10255,7 +10355,7 @@ public:
           parity_ += git->second.par_delta;
           replayed = true;
         }
-      } else {
+      } else if (git != multi_graphs_.end()) {
         git->second.used = ++multi_graph_tick_;
         multi_stage_evs_.clear();
         if (graft_on) {
@@ -10283,13 +10383,17 @@ public:
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         S.q->memcpy(S.emb_d, emb_host_pinned_, size_t(total_rows) * kDim * sizeof(uint16_t));
-        // In-order queue: waiting on the second H2D memcpy event guarantees both emb_host_pinned_ & multi_desc_host_pinned_ reads finished.
-        multi_stage_evs_.push_back(
-            S.q->memcpy(S.multi_desc_d, multi_desc_host_pinned_, sizeof(arch::nemochonk::TpMultiStepDesc)));
+        auto ev = S.q->memcpy(S.multi_desc_d, multi_desc_host_pinned_, sizeof(arch::nemochonk::TpMultiStepDesc));
+        if (tree_mode) {
+          S.q->memcpy(S.tree_parent_d, tree_meta_host_pinned_->parent, size_t(total_rows) * sizeof(int32_t));
+          ev = S.q->memcpy(S.tree_mask_d, tree_meta_host_pinned_->mask, size_t(total_rows) * sizeof(uint32_t));
+        }
+        // In-order queue: waiting on the last H2D memcpy event guarantees all pinned host staging reads finished.
+        multi_stage_evs_.push_back(ev);
         k_unpack_emb(*S.q, S.emb_d, S.streams, total_rows);
       }
       run_all_blocks_core(0, 0, total_rows, /*prefill=*/false, /*graph_mode=*/false, 0, /*run_head=*/true, -1,
-                          need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig);
+                          need_tape, &smap, sparse_mask, 0, 40, seg_buckets_sig, tree_mode);
     }
   }
 
@@ -10477,11 +10581,11 @@ public:
   }
 
   // ---------- Speculative Decoding (DBlaze-2 Chain/Tree + Native MTP + Copy Lookup) ----------
-  void store_dflash_tree_parents(int slot, size_t n_drafts) {
+  void store_dflash_tree_parents(int slot, size_t n_drafts, int seg = 0) {
     auto &dst = tree_parents_[static_cast<size_t>(slot)];
     dst.clear();
     if (!dflash_ || n_drafts == 0) return;
-    const auto &tp = dflash_->tree_parents(0);
+    const auto &tp = dflash_->tree_parents(seg);
     if (tp.size() < n_drafts + 1) return;
     bool is_chain = true;
     for (size_t i = 1; i <= n_drafts; ++i)
@@ -10490,8 +10594,19 @@ public:
       dst.assign(tp.begin(), tp.begin() + static_cast<std::ptrdiff_t>(n_drafts + 1));
   }
 
+  bool own_rows(int sequences) const override { return sequences > 1 && sequences <= tree_seqs_; }
+
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
-    return slots.size() == 1 && rows.size() == 1 && rows[0] <= kMaxTreeVerifyRows;
+    if (slots.empty() || slots.size() != rows.size() || slots.size() > static_cast<size_t>(tree_seqs_))
+      return false;
+    const int cap = (slots.size() == 1) ? kMaxTreeVerifyRows : dflash_row_cap();
+    int total = 0;
+    for (int r : rows) {
+      if (r < 1 || r > kMaxTreeVerifyRows)
+        return false;
+      total += r;
+    }
+    return total <= cap;
   }
 
   std::vector<int> draft_parents(int slot) const override {
@@ -10516,7 +10631,7 @@ public:
       draft_time_ += dflash_->draft_ms() * 1e-3;
       if (res.empty()) return {};
       if (static_cast<int>(res[0].size()) > d) res[0].resize(static_cast<size_t>(d));
-      if (sequences == 1) store_dflash_tree_parents(slot, res[0].size());
+      if (sequences <= tree_seqs_) store_dflash_tree_parents(slot, res[0].size(), 0);
       else tree_parents_[static_cast<size_t>(slot)].clear();
       return std::move(res[0]);
     }
@@ -10535,14 +10650,16 @@ public:
       std::vector<int> slots_v(static_cast<size_t>(n_seqs));
       std::vector<int> row0_v(static_cast<size_t>(n_seqs));
       std::vector<int> rows_v(static_cast<size_t>(n_seqs));
+      std::vector<const int *> seg_parents(static_cast<size_t>(n_seqs), nullptr);
       std::vector<int32_t> toks_v;
       toks_v.reserve(arch::nemochonk::kMaxMultiVerifyRows);
       TpSlotMap smap{};
       smap.n_segs = n_seqs;
       int total_rows = 0;
+      bool any_tree = false;
       for (int k = 0; k < n_seqs; ++k) {
         const auto &s = segments[static_cast<size_t>(k)];
-        ensure(s.slot >= 0 && s.slot < num_slots_ && !s.parent && s.tokens && s.rows >= 1 &&
+        ensure(s.slot >= 0 && s.slot < num_slots_ && (!s.parent || n_seqs <= tree_seqs_) && s.tokens && s.rows >= 1 &&
                    s.rows <= arch::nemochonk::kMaxSingleVerifyRows,
                "invalid multi-slot verify segment");
         ensure(!(seen_slots & (1u << s.slot)), "duplicate slot in multi-slot verify");
@@ -10556,6 +10673,8 @@ public:
         slots_v[static_cast<size_t>(k)] = s.slot;
         row0_v[static_cast<size_t>(k)] = total_rows;
         rows_v[static_cast<size_t>(k)] = s.rows;
+        seg_parents[static_cast<size_t>(k)] = s.parent;
+        if (s.parent) any_tree = true;
         smap.seg_slot[k] = s.slot;
         smap.seg_row0[k] = total_rows;
         smap.seg_rows[k] = s.rows;
@@ -10571,23 +10690,31 @@ public:
       const bool need_tape = (total_rows > n_seqs);
       if (need_tape)
         ensure(total_rows <= verify_tape_rows_, "multi-slot verify rows exceed verify_tape_rows_");
+      const bool tree_mode = need_tape && any_tree;
+      if (tree_mode) {
+        for (int k = 0; k < n_seqs; ++k) {
+          const int r0 = row0_v[static_cast<size_t>(k)];
+          const int sr = rows_v[static_cast<size_t>(k)];
+          build_tree_masks(seg_parents[static_cast<size_t>(k)], sr, tree_parent_h_.data() + r0,
+                           tree_mask_h_.data() + r0, tree_depth_h_.data() + r0);
+        }
+      }
 
       for (int k = 0; k < n_seqs; ++k) {
         const int p0 = smap.pos[smap.seg_row0[k]];
         kv_guard(smap.seg_slot[k], static_cast<int64_t>(p0) + smap.seg_rows[k]);
       }
 
-      if (engram_graft_) {
-        std::vector<const int *> seg_parents(static_cast<size_t>(n_seqs), nullptr);
+      if (engram_graft_)
         engram_graft_->begin_verify_segments(slots_v, rows_v, toks_v.data(), seg_parents);
-      }
-      run_multi_graphed_or_eager(smap, toks_v.data(), need_tape, /*allow_graph=*/true);
+      run_multi_graphed_or_eager(smap, toks_v.data(), need_tape, /*allow_graph=*/true, tree_mode);
       if (cap_on_) cap_rows_ = total_rows;
       verify_slots_ = std::move(slots_v);
       verify_seg_row0_ = std::move(row0_v);
       verify_seg_rows_ = std::move(rows_v);
       verify_inputs_ = std::move(toks_v);
       verify_multi_ = true;
+      verify_is_tree_ = tree_mode;
       verifying_ = total_rows;
       verify_used_host_tape_ = false;
       last_rows_ = total_rows;
@@ -10778,6 +10905,24 @@ public:
     cached_picks_rows_ = 0;
   }
 
+  // Compact accepted tree path rows into contiguous DSA KV + index slots [p0 .. p0 + cmap.n - 1].
+  void compact_slot_kv(int slot, int p0, const TreeCompactMap &cmap) {
+    const size_t base_off = kv_base(slot);
+    for (int c = 0; c < C_; ++c) {
+      auto &S = cs_[static_cast<size_t>(c)];
+      for (int i = 0; i < 40; ++i) {
+        auto &b = S.blocks[static_cast<size_t>(i)];
+        if (!b.is_dsa) continue;
+        if (kv_mode_ == arch::nemochonk::KvMode::int4)
+          k_compact_int4_kv(*S.q, b.int4_kv, b.index_keys_fp8, base_off, p0, cmap);
+        else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
+          k_compact_packed_kv(*S.q, b.packed_kv, b.index_keys, base_off, p0, cmap);
+        else
+          k_compact_half_kv(*S.q, b.half_kv, b.index_keys, base_off, p0, cmap);
+      }
+    }
+  }
+
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override {
     if (verify_multi_) {
       for (int sl : verify_slots_) tree_parents_[static_cast<size_t>(sl)].clear();
@@ -10787,47 +10932,59 @@ public:
                  static_cast<int>(verify_seg_rows_.size()) == n_seqs,
              "invalid multi-slot accept");
       const int max_d = active_draft_depth();
+      std::vector<TreeCompactMap> cmaps(static_cast<size_t>(n_seqs));
+      std::vector<int> leaves(static_cast<size_t>(n_seqs), 0);
       for (int k = 0; k < n_seqs; ++k) {
         const auto &a = accepted[static_cast<size_t>(k)];
         const int r0 = verify_seg_row0_[static_cast<size_t>(k)];
         const int sr = verify_seg_rows_[static_cast<size_t>(k)];
-        ensure(!a.path && a.next && a.n >= 1 && a.n <= sr && a.depth >= 0 && a.depth <= max_d,
+        ensure(a.next && a.n >= 1 && a.n <= sr && a.depth >= 0 && a.depth <= max_d,
                "invalid multi-slot accept item");
-        ensure(std::equal(a.next, a.next + a.n - 1, verify_inputs_.begin() + r0 + 1),
-               "non-prefix multi-slot acceptance");
+        ensure(!a.path || verify_is_tree_, "multi-slot accept path without tree verify");
+        auto &cm = cmaps[static_cast<size_t>(k)];
+        cm.n = a.n;
+        if (a.path) {
+          ensure(a.path[0] == 0, "multi-slot accept path must start at root 0");
+          cm.src[0] = 0;
+          for (int i = 1; i < a.n; ++i) {
+            const int r = a.path[i];
+            ensure(r > a.path[i - 1] && r < sr, "multi-slot accept path must strictly ascend within segment");
+            ensure(tree_parent_h_[static_cast<size_t>(r0 + r)] == a.path[i - 1],
+                   "multi-slot accept path does not follow tree parent");
+            ensure(a.next[i - 1] == verify_inputs_[static_cast<size_t>(r0 + r)],
+                   "multi-slot accept path token mismatch");
+            cm.src[i] = r;
+          }
+          leaves[static_cast<size_t>(k)] = a.path[a.n - 1];
+        } else {
+          ensure(std::equal(a.next, a.next + a.n - 1, verify_inputs_.begin() + r0 + 1),
+                 "non-prefix multi-slot acceptance");
+          for (int i = 0; i < a.n; ++i) cm.src[i] = i;
+          leaves[static_cast<size_t>(k)] = a.n - 1;
+        }
       }
 
       // Build fused multi-slot GDP rollback map (submitted asynchronously AFTER dflash_->pass() so
-      // rollback never blocks DBlaze-2 drafting; same in-order queue guarantees strict ordering).
+      // rollback/compaction never blocks DBlaze-2 drafting; same in-order queue guarantees strict ordering).
       TpRollbackMap rmap{};
       rmap.count = 0;
       for (int k = 0; k < n_seqs; ++k) {
         const int sr = verify_seg_rows_[static_cast<size_t>(k)];
-        const int an = accepted[static_cast<size_t>(k)].n;
-        const int tr = arch::nemochonk::gdp_rollback_tape_row(verify_seg_row0_[static_cast<size_t>(k)], sr, an);
-        if (tr < 0) continue;
+        const int leaf = leaves[static_cast<size_t>(k)];
+        if (leaf == sr - 1) continue;
         rmap.slot[rmap.count] = verify_slots_[static_cast<size_t>(k)];
-        rmap.tape_row[rmap.count] = tr;
+        rmap.tape_row[rmap.count] = verify_seg_row0_[static_cast<size_t>(k)] + leaf;
         ++rmap.count;
       }
-      auto submit_multi_rollback = [&]() {
-        if (rmap.count <= 0) return;
-        const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          k_gdp_rollback_all_layers(*S.q, S.gdp_hist_ptrs_d, S.gdp_state_ptrs_d, S.gdp_hist_tape_ptrs_d,
-                                    S.gdp_state_tape_ptrs_d, S.gdp_layer_count, hsz, ssz, rmap);
-        }
-      };
 
       if (has_mtp_ && depth_ > 0) {
         for (int k = 0; k < n_seqs; ++k) {
           const int sl = verify_slots_[static_cast<size_t>(k)];
           const int p0 = slot_pos_[static_cast<size_t>(sl)];
           const int r0 = verify_seg_row0_[static_cast<size_t>(k)];
-          const int an = accepted[static_cast<size_t>(k)].n;
-          for (int j = 0; j < an; ++j)
-            mtp_prime_row(sl, p0 + j, verify_inputs_[static_cast<size_t>(r0 + j)], r0 + j);
+          const auto &cm = cmaps[static_cast<size_t>(k)];
+          for (int j = 0; j < cm.n; ++j)
+            mtp_prime_row(sl, p0 + j, verify_inputs_[static_cast<size_t>(r0 + cm.src[j])], r0 + cm.src[j]);
         }
       }
 
@@ -10841,10 +10998,27 @@ public:
         p0_done[static_cast<size_t>(k)] = slot_pos_[static_cast<size_t>(sl)];
         keep_done[static_cast<size_t>(k)] = accepted[static_cast<size_t>(k)].n;
         slot_pos_[static_cast<size_t>(sl)] = p0_done[static_cast<size_t>(k)] + keep_done[static_cast<size_t>(k)];
-        if (engram_graft_) engram_graft_->commit_verify(sl, keep_done[static_cast<size_t>(k)] - 1);
+        if (engram_graft_) engram_graft_->commit_verify(sl, leaves[static_cast<size_t>(k)]);
       }
+      auto submit_multi_rollback = [&]() {
+        if (rmap.count > 0) {
+          const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
+          for (int c = 0; c < C_; ++c) {
+            auto &S = cs_[static_cast<size_t>(c)];
+            k_gdp_rollback_all_layers(*S.q, S.gdp_hist_ptrs_d, S.gdp_state_ptrs_d, S.gdp_hist_tape_ptrs_d,
+                                      S.gdp_state_tape_ptrs_d, S.gdp_layer_count, hsz, ssz, rmap);
+          }
+        }
+        for (int k = 0; k < n_seqs; ++k) {
+          const auto &cm = cmaps[static_cast<size_t>(k)];
+          if (cm.n > 1 && cm.src[cm.n - 1] != cm.n - 1)
+            compact_slot_kv(slots_done[static_cast<size_t>(k)], p0_done[static_cast<size_t>(k)], cm);
+        }
+      };
+
       verifying_ = 0;
       verify_multi_ = false;
+      verify_is_tree_ = false;
       verify_slots_.clear();
       verify_seg_row0_.clear();
       verify_seg_rows_.clear();
@@ -10881,9 +11055,10 @@ public:
               const int sl = slots_done[static_cast<size_t>(s)];
               const int p0 = p0_done[static_cast<size_t>(s)];
               const int an = keep_done[static_cast<size_t>(s)];
+              const auto &cm = cmaps[static_cast<size_t>(s)];
               dsegs.push_back(arch::DFlash::Seg{sl, p0, p0 + an, accepted[static_cast<size_t>(s)].next[an - 1]});
               for (int r = 0; r < ch.ctx_rows; ++r)
-                map[idx * ch.ctx_rows + r] = row0_done[static_cast<size_t>(s)] + std::min(r, an - 1);
+                map[idx * ch.ctx_rows + r] = row0_done[static_cast<size_t>(s)] + cm.src[std::min(r, an - 1)];
             }
             dflash_->stage_step_features(map, cn * ch.ctx_rows);
             // step_seqs = n_seqs (total sequences in this engine step, matching qwen38/model.cpp)
@@ -10897,7 +11072,11 @@ public:
                 const int d = want_d[static_cast<size_t>(s)];
                 if (static_cast<int>(res[static_cast<size_t>(idx)].size()) > d)
                   res[static_cast<size_t>(idx)].resize(static_cast<size_t>(d));
-                tree_parents_[static_cast<size_t>(slots_done[static_cast<size_t>(s)])].clear();
+                if (n_seqs <= tree_seqs_)
+                  store_dflash_tree_parents(slots_done[static_cast<size_t>(s)], res[static_cast<size_t>(idx)].size(),
+                                            idx);
+                else
+                  tree_parents_[static_cast<size_t>(slots_done[static_cast<size_t>(s)])].clear();
                 out[static_cast<size_t>(s)] = std::move(res[static_cast<size_t>(idx)]);
               }
             }
@@ -10985,23 +11164,7 @@ public:
                                     S.gdp_state_tape_ptrs_d, S.gdp_layer_count, hsz, ssz, rmap);
         }
       }
-      if (need_compact) {
-        // Compact accepted tree path rows into contiguous DSA KV + index slots [p0 .. p0 + a.n - 1]
-        const size_t base_off = kv_base(slot);
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          for (int i = 0; i < 40; ++i) {
-            auto &b = S.blocks[static_cast<size_t>(i)];
-            if (!b.is_dsa) continue;
-            if (kv_mode_ == arch::nemochonk::KvMode::int4)
-              k_compact_int4_kv(*S.q, b.int4_kv, b.index_keys_fp8, base_off, p0, cmap);
-            else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
-              k_compact_packed_kv(*S.q, b.packed_kv, b.index_keys, base_off, p0, cmap);
-            else
-              k_compact_half_kv(*S.q, b.half_kv, b.index_keys, base_off, p0, cmap);
-          }
-        }
-      }
+      if (need_compact) compact_slot_kv(slot, p0, cmap);
     };
     if (has_mtp_ && depth_ > 0)
       mtp_prime(slot, p0, verify_inputs_.data(), a.n);

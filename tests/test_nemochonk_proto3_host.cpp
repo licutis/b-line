@@ -1,6 +1,6 @@
-// Pure-CPU host unit tests for Prototype 3 (llm-yyi.3):
+// Pure-CPU host unit tests for slot-agnostic multi_graphs_, LRU cap, and 32-row verify/sampler:
 //   - TpMultiStepDesc 512 B aligned device descriptor layout & field offsets
-//   - Slot-ID-agnostic & Option-2B-slab-compaction-immune MultiGraphKey invariance
+//   - Slot-ID-agnostic & KV-pool-move-immune MultiGraphKey invariance
 //   - Single-entry LRU eviction ordering & cap (XEN_NEMO_MULTI_GRAPH_CAP, default 32)
 //   - kMaxMultiVerifyRows = 32 draft-depth scaling (c=8 -> depth=3, c=16 -> depth=1)
 //   - kMaxDraftDepth = 15 decoupling via kMaxSingleVerifyRows = 16 (--drafter-depth 16 still rejected/clamped!)
@@ -9,13 +9,14 @@
 
 #include "../src/arch/nemochonk/multislot_draft.hpp"
 #include "../src/arch/nemochonk/serve_options.hpp"
-#include "../src/arch/nemochonk/slab_pool.hpp"
+#include "../src/arch/nemochonk/kv_pool.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <tuple>
 #include <vector>
 
@@ -127,19 +128,18 @@ void test_slot_agnostic_and_slab_immune_key() {
   check(unpack_seg_bucket(std::get<1>(km), 0, kCtx) == 0, "dense segment 0 has bucket 0");
   check(unpack_seg_bucket(std::get<1>(km), 7, kCtx) == 131072, "100K segment 7 has bucket 131072");
 
-  // Option 2B slab compaction immunity: relocating a slot in SlabPool changes slot_base_tok in TpMultiStepDesc,
+  // KV pool compaction immunity: relocating a slot in KvPool changes slot_base_tok in TpMultiStepDesc,
   // while MultiGraphKey remains 100% unchanged!
-  SlabPool pool(/*num_slots=*/16, /*ctx=*/262144, /*pool_tokens=*/1048576, /*slab_tokens=*/16384);
-  check(pool.enabled(), "Option 2B SlabPool enabled");
-  const auto r0 = pool.reserve(0, 16384);
-  const auto r1 = pool.reserve(1, 16384);
-  const auto r2 = pool.reserve(2, 16384);
-  check(r0.ok && r1.ok && r2.ok, "initial slab reservations succeed");
-  const size_t base0_before = pool.slot_base_tok(0);
-  const auto grow0 = pool.reserve(0, 65536); // forces relocation of slot 0 (or neighbor)
-  check(grow0.ok, "growing slot 0 with compaction succeeds");
-  const size_t base0_after = pool.slot_base_tok(0);
-  check(base0_after != base0_before || !grow0.moves.empty(), "slab compaction relocated at least one slot");
+  xenithium::nemochonk::KvPool pool(/*slots=*/16, /*context=*/262144, /*tokens=*/1048576);
+  check(pool.on(), "KvPool enabled");
+  std::vector<xenithium::nemochonk::KvMove> mv;
+  check(pool.reserve(0, 16384, mv) && pool.reserve(1, 16384, mv) && pool.reserve(2, 16384, mv),
+        "initial pool reservations succeed");
+  const size_t base0_before = static_cast<size_t>(pool.base(0));
+  mv.clear();
+  check(pool.reserve(0, 131072, mv), "growing slot 0 past home spacing succeeds");
+  const size_t base0_after = static_cast<size_t>(pool.base(0));
+  check(base0_after != base0_before || !mv.empty(), "KV pool compaction relocated at least one slot");
 
   TpMultiStepDesc d_before{}, d_after{};
   d_before.slot_base_tok[0] = static_cast<uint64_t>(base0_before);
@@ -150,9 +150,9 @@ void test_slot_agnostic_and_slab_immune_key() {
                                  make_multi_graph_flags(false, false, 0u)};
   const MultiGraphKey key_after{make_seg_rows_profile(rows_step, 2), pack_seg_buckets_sig(pos_step, rows_step, 2, kCtx),
                                 make_multi_graph_flags(false, false, 0u)};
-  check(key_before == key_after, "MultiGraphKey completely immune to Option 2B slab compaction");
-  check(d_before.slot_base_tok[0] != d_after.slot_base_tok[0] || !grow0.moves.empty(),
-        "TpMultiStepDesc carries live slab base token offset");
+  check(key_before == key_after, "MultiGraphKey completely immune to KV pool compaction");
+  check(d_before.slot_base_tok[0] != d_after.slot_base_tok[0] || !mv.empty(),
+        "TpMultiStepDesc carries live KV base token offset");
 }
 
 void test_lru_eviction_and_cap() {
@@ -280,6 +280,32 @@ void test_env_toggle_parsing() {
   check(parse_env_int_clamped("999", 32, 4, 128) == 128, "cap 999 -> clamped 128");
 }
 
+void test_collapsed_own_rows_profile_and_tree_flags() {
+  // Unequal own_rows partitions at C=4 with identical (n_segs=4, total_rows=20) collapse to ONE profile key
+  const auto p_a = make_collapsed_seg_profile(4, 20);
+  const auto p_b = make_collapsed_seg_profile(4, 20);
+  const auto p_c = make_collapsed_seg_profile(4, 21);
+  const auto p_d = make_collapsed_seg_profile(3, 20);
+  check(p_a == p_b, "collapsed own_rows profile deduplicates same (n_segs, total_rows)");
+  check(p_a != p_c, "collapsed profile separates distinct total_rows");
+  check(p_a != p_d, "collapsed profile separates distinct n_segs");
+
+  // Enumerate all 4-segment partitions with r_i in 1..8 (4096 combinations): collapsed cardinality <= 29!
+  std::set<SegRowsProfile> uniq;
+  for (int a = 1; a <= 8; ++a)
+    for (int b = 1; b <= 8; ++b)
+      for (int c = 1; c <= 8; ++c)
+        for (int d = 1; d <= 8; ++d)
+          uniq.insert(make_collapsed_seg_profile(4, a + b + c + d));
+  check(uniq.size() == 29, "4096 C=4 own_rows shapes collapse to exactly 29 keys (sum 4..32)");
+
+  // tree_mode bit 3 separates multi-slot tree-verify graphs from linear verify graphs
+  const uint8_t f_lin = make_multi_graph_flags(false, true, 0u, false);
+  const uint8_t f_tree = make_multi_graph_flags(false, true, 0u, true);
+  check(f_lin != f_tree && (f_tree & 8u) != 0u && (f_lin & 8u) == 0u,
+        "tree_mode bit 3 cleanly separates tree and linear MultiGraphKey flags");
+}
+
 } // namespace
 
 int main() {
@@ -289,6 +315,7 @@ int main() {
   test_32row_draft_scaling_and_single_slot_decoupling();
   test_32bit_row_sparse_mask();
   test_env_toggle_parsing();
+  test_collapsed_own_rows_profile_and_tree_flags();
   std::printf("test_nemochonk_proto3_host: %d checks, %d failed\n", g_pass + g_fail, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

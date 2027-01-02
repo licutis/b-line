@@ -1,4 +1,4 @@
-// Pure-CPU host unit tests for NemoChonk Prototype 2 (llm-yyi.2):
+// Pure-CPU host unit tests for NemoChonk small-M MoE & Dense L2::stream32 fast path:
 //   - Small-M MoE overflow bin-splitting (rows = 1..32, ne in {128, 256, 512})
 //   - Tight worst-case bin bound: small_moe_max_bins(rows, ne) == min(R, (R + 7*ne)/8)
 //   - Adversarial collision stress (all 32 rows -> same 10 experts: count=32 -> 4 bins of 8, disjoint routes)

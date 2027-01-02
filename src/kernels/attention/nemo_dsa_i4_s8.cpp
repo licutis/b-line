@@ -1525,12 +1525,14 @@ void index_scores_fp8_dec_128(sycl::queue &q, const float *query, const uint8_t 
 }
 
 // Batched Multi-Slot 128-GRF ESIMD XMX FP8 Indexer (up to 16 segments, 32 total rows, <=16 rows/seg).
-// 100% slot-ID-agnostic & Option-2B-slab-compaction-immune: reads slot_base_tok_d, pos_d, row_sparse_mask_d live on device.
+// 100% slot-ID-agnostic & KV-pool-move-immune: reads slot_base_tok_d, pos_d, seg_row0_d, seg_rows_d, row_sparse_mask_d live on device.
 void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_t *keys, const float *weights,
                                 uint32_t *ranks, uint32_t *block_max, const uint64_t *slot_base_tok_d,
-                                const int32_t *pos_d, const uint32_t *row_sparse_mask_d, MultiIdxGrid grid,
-                                int stride, int bm_stride) {
-  if (grid.n_segs <= 0 || grid.n_segs > 16 || !slot_base_tok_d || !pos_d || !row_sparse_mask_d)
+                                const int32_t *pos_d, const uint8_t *seg_row0_d, const uint8_t *seg_rows_d,
+                                const uint32_t *row_sparse_mask_d, MultiIdxGrid grid, int stride, int bm_stride,
+                                const uint32_t *tree_mask_d) {
+  if (grid.n_segs <= 0 || grid.n_segs > 16 || !slot_base_tok_d || !pos_d || !seg_row0_d || !seg_rows_d ||
+      !row_sparse_mask_d)
     return;
   constexpr int kKBlock = 256;
   constexpr int kThreads = 8;
@@ -1549,23 +1551,21 @@ void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_
         const int tid = static_cast<int>(it.get_local_id(0));
         int sg = 0;
         int kb_prev = 0;
-        int r0_seg = 0;
-        int sr = 0;
         bool found = false;
 #pragma unroll
         for (int s = 0; s < 16; ++s) {
           const int end_s = grid.seg_kb_end[s];
           if (!found && s < grid.n_segs && wg < end_s) {
             sg = s;
-            r0_seg = static_cast<int>(grid.seg_row0[s]);
-            sr = static_cast<int>(grid.seg_rows[s]);
             found = true;
           } else if (!found) {
             kb_prev = end_s;
           }
         }
         const int kb_id = wg - kb_prev;
-        const int pos = pos_d[sg];
+        const int r0_seg = found ? static_cast<int>(seg_row0_d[sg]) : 0;
+        const int sr = found ? static_cast<int>(seg_rows_d[sg]) : 0;
+        const int pos = found ? pos_d[sg] : 0;
         const int max_tok = pos + sr;
         const int t_blk = kb_id * kKBlock;
         if (!found || sr <= 0 || sr > 16 || r0_seg >= 32 || t_blk >= max_tok)
@@ -1659,6 +1659,16 @@ void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_
               esimd::simd<uint32_t, 16> rank = bits ^ 0x80000000u;
               rank.merge(~bits, (bits >> 31) != 0u);
 
+              if (tree_mask_d && (t0 + 16 > pos)) {
+                const uint32_t tmask = tree_mask_d[r0_seg + r];
+#pragma unroll
+                for (int kk = 0; kk < 16; ++kk) {
+                  const int tk = t0 + kk;
+                  if (tk >= pos && tk < count && (((tmask >> (tk - pos)) & 1u) == 0u))
+                    rank[kk] = 0u;
+                }
+              }
+
               uint32_t *dst = ranks_seg + static_cast<size_t>(r) * stride + t0;
               if (t0 + 16 <= count) {
                 esimd::block_store<uint32_t, 16>(dst, rank);
@@ -1682,7 +1692,8 @@ void index_scores_fp8_multi_128(sycl::queue &q, const float *query, const uint8_
 // Batched Multi-Slot 128-GRF Exact Block-Max Top-2048 Token Selector (up to 32 rows, slot-ID-agnostic via device desc).
 void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
                                 const int32_t *pos_d, const uint8_t *row_seg_d, const uint8_t *row_off_d,
-                                const uint32_t *row_sparse_mask_d, int rows, int stride, int bm_stride) {
+                                const uint32_t *row_sparse_mask_d, int rows, int stride, int bm_stride,
+                                const uint32_t *tree_mask_d) {
   if (rows <= 0 || rows > 32 || !pos_d || !row_seg_d || !row_off_d || !row_sparse_mask_d)
     return;
   namespace tk = xenithium::kernels::topk;
@@ -1703,12 +1714,16 @@ void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uin
           const int j = static_cast<int>(row_off_d[r]);
           const int pos = pos_d[sg];
           const int count = pos + j + 1;
+          const uint32_t tmask = tree_mask_d ? tree_mask_d[r] : 0xffffffffu;
+          auto tree_alive = [=](int tok) -> bool {
+            return !tree_mask_d || tok < pos || (((tmask >> (tok - pos)) & 1u) != 0u);
+          };
           int32_t *dst = selected + static_cast<size_t>(r) * (kDsaTop + 1);
           const uint32_t *row_ranks = ranks + static_cast<size_t>(r) * stride;
 
           if (!block_max || count <= 8192) {
             tk::topk_wg<true>(
-                it, {&hist[0], &scratch[0]}, count, [](int) { return true; },
+                it, {&hist[0], &scratch[0]}, count, tree_alive,
                 [=](int i) { return row_ranks[i]; }, [](int i) { return i; }, kDsaTop, dst, dst + kDsaTop);
             return;
           }
@@ -1789,13 +1804,16 @@ void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uin
             const int n_cand = n_surv * 16;
             tk::topk_wg<true>(
                 it, {&hist[0], &scratch[0]}, n_cand,
-                [=](int i) { return (surv_tiles[i >> 4] * 16 + (i & 15)) < count; },
+                [=](int i) {
+                  const int tok = surv_tiles[i >> 4] * 16 + (i & 15);
+                  return tok < count && tree_alive(tok);
+                },
                 [=](int i) { return row_ranks[surv_tiles[i >> 4] * 16 + (i & 15)]; },
                 [=](int i) { return surv_tiles[i >> 4] * 16 + (i & 15); }, kDsaTop, dst, dst + kDsaTop);
           } else {
             tk::topk_wg<true>(
                 it, {&hist[0], &scratch[0]}, count,
-                [=](int i) { return bm_row[i >> 4] >= T_tile; },
+                [=](int i) { return bm_row[i >> 4] >= T_tile && tree_alive(i); },
                 [=](int i) { return row_ranks[i]; }, [](int i) { return i; }, kDsaTop, dst, dst + kDsaTop);
           }
         });
@@ -1806,7 +1824,7 @@ void select_tokens_bm_multi_128(sycl::queue &q, const uint32_t *ranks, const uin
 void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
                               const uint64_t *slot_base_tok_d, const int32_t *pos_d, const uint8_t *row_seg_d,
                               const uint8_t *row_off_d, const uint32_t *row_sparse_mask_d, int lh, int rows,
-                              int nsplit, float *partials, bf16 *result_bf16) {
+                              int nsplit, float *partials, bf16 *result_bf16, const uint32_t *tree_mask_d) {
   if (rows <= 0 || rows > 32 || lh <= 0 || nsplit <= 0 || !slot_base_tok_d || !pos_d || !row_seg_d || !row_off_d ||
       !row_sparse_mask_d)
     return;
@@ -1840,7 +1858,10 @@ void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, con
         const size_t base_off = static_cast<size_t>(slot_base_tok_d[sg]);
         const bool is_sparse = (((*row_sparse_mask_d) >> row) & 1u) != 0u;
         const int pos = pos_d[sg];
-        const int count = is_sparse ? kDsaTop : (pos + j + 1);
+        // PR #210 causal tile order: pack visible tree ancestors before forming 32-key tiles.
+        const uint32_t path = (!is_sparse && tree_mask_d) ? tree_mask_d[row] : 0u;
+        const int path_len = path ? static_cast<int>(esimd::cbit(path)) : (j + 1);
+        const int count = is_sparse ? kDsaTop : (pos + path_len);
         const int tiles_total = (count + 31) / 32;
         const int tile_beg = (sp * tiles_total) / nsplit;
         const int tile_end = ((sp + 1) * tiles_total) / nsplit;
@@ -1880,16 +1901,20 @@ void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, con
           const int k0 = tl * 32;
           const int n_valid = (count - k0 < 32) ? (count - k0) : 32;
           esimd::simd<int32_t, 32> idx;
-          esimd::simd<uint32_t, 32> alive(1u);
           if (is_sparse) {
             const int32_t *sel_p = selected + static_cast<size_t>(row) * (kDsaTop + 1) + k0;
             idx = esimd::block_load<int32_t, 32>(sel_p);
-            alive.merge(esimd::simd<uint32_t, 32>(0u), lane_i >= n_valid);
           } else {
             idx = lane_i + k0;
-            alive.merge(esimd::simd<uint32_t, 32>(0u), lane_i >= n_valid);
+            if (path_len != j + 1 && k0 + n_valid > pos) {
+              uint32_t bits = path;
+              for (int p = pos; p < k0 + n_valid; ++p) {
+                if (p >= k0) idx[p - k0] = pos + static_cast<int>(esimd::fbl(bits));
+                bits &= bits - 1;
+              }
+            }
           }
-          const esimd::simd_mask<32> vm = (alive != 0u);
+          const esimd::simd_mask<32> vm = lane_i < n_valid;
 
           const uint32_t s_base = static_cast<uint32_t>((tl & 1) * 4096);
           esimd::simd<float, 256> sp_all(0.f);
@@ -2072,7 +2097,7 @@ void attend_i4_bf16_multi_128(sycl::queue &q, const float *query, KvView kv, con
 void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const int32_t *selected,
                             const uint64_t *slot_base_tok_d, const int32_t *pos_d, const uint8_t *row_seg_d,
                             const uint8_t *row_off_d, const uint32_t *row_sparse_mask_d, int lh, int rows,
-                            int nsplit, float *partials, bf16 *result_bf16) {
+                            int nsplit, float *partials, bf16 *result_bf16, const uint32_t *tree_mask_d) {
   if (rows <= 0 || rows > 32 || lh <= 0 || nsplit <= 0 || !slot_base_tok_d || !pos_d || !row_seg_d || !row_off_d ||
       !row_sparse_mask_d)
     return;
@@ -2106,7 +2131,10 @@ void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const
         const size_t base_off = static_cast<size_t>(slot_base_tok_d[sg]);
         const bool is_sparse = (((*row_sparse_mask_d) >> row) & 1u) != 0u;
         const int pos = pos_d[sg];
-        const int count = is_sparse ? kDsaTop : (pos + j + 1);
+        // PR #210 causal tile order: pack visible tree ancestors before forming 32-key s8 probability tiles.
+        const uint32_t path = (!is_sparse && tree_mask_d) ? tree_mask_d[row] : 0u;
+        const int path_len = path ? static_cast<int>(esimd::cbit(path)) : (j + 1);
+        const int count = is_sparse ? kDsaTop : (pos + path_len);
         const int tiles_total = (count + 31) / 32;
         const int tile_beg = (sp * tiles_total) / nsplit;
         const int tile_end = ((sp + 1) * tiles_total) / nsplit;
@@ -2155,16 +2183,20 @@ void attend_i4_s8_multi_128(sycl::queue &q, const float *query, KvView kv, const
           const int k0 = tl * 32;
           const int n_valid = (count - k0 < 32) ? (count - k0) : 32;
           esimd::simd<int32_t, 32> idx;
-          esimd::simd<uint32_t, 32> alive(1u);
           if (is_sparse) {
             const int32_t *sel_p = selected + static_cast<size_t>(row) * (kDsaTop + 1) + k0;
             idx = esimd::block_load<int32_t, 32>(sel_p);
-            alive.merge(esimd::simd<uint32_t, 32>(0u), lane_i >= n_valid);
           } else {
             idx = lane_i + k0;
-            alive.merge(esimd::simd<uint32_t, 32>(0u), lane_i >= n_valid);
+            if (path_len != j + 1 && k0 + n_valid > pos) {
+              uint32_t bits = path;
+              for (int p = pos; p < k0 + n_valid; ++p) {
+                if (p >= k0) idx[p - k0] = pos + static_cast<int>(esimd::fbl(bits));
+                bits &= bits - 1;
+              }
+            }
           }
-          const esimd::simd_mask<32> vm = (alive != 0u);
+          const esimd::simd_mask<32> vm = lane_i < n_valid;
 
           const uint32_t s_base = static_cast<uint32_t>((tl & 1) * 4096);
           esimd::simd<float, 256> sp_all(0.f);
