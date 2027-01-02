@@ -21,6 +21,7 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/kernels/attention/nemo_dsa_xmx.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/linear_attention/nemo_gdp_xmx.hpp"
 #include "xenithium/kernels/residual/nemo_ar_mhc.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -5564,6 +5565,7 @@ struct CardState {
   // Lazy-allocated capture buffers (0 bytes during normal serving)
   bf16 *cap_taps_d = nullptr;     // Card 0 only: [batch][5 * kDim]
   bf16 *cap_head_d = nullptr;     // All cards:   [batch][kDim]
+  bf16 *df_read_d = nullptr;      // All cards:   [batch][kDim], a readout tap of the drafter
   CardTop1 *cap_top1_d = nullptr; // All cards:   [max_head_rows]
 
   // Separate ownership list for resizable verify tapes (freed cleanly on resize and in free_all)
@@ -6289,6 +6291,7 @@ class TpModel final : public TpStepModel {
   std::unique_ptr<arch::DFlash> dflash_;
   bf16 *emb_pinned_ = nullptr; // Fabric host-pinned [kVocab][kDim] shared across all cards (0 GiB VRAM)
   std::array<int, 40> dflash_feat_of_{};
+  std::array<int, 40> dflash_read_of_{};  // readout taps: the feature taken after block i (= the input of block i + 1)
   std::vector<arch::DFlash::Lend> df_lend_;
   int dflash_depth_ = 0;
   bool dflash_tree_on_ = false;
@@ -6447,7 +6450,7 @@ class TpModel final : public TpStepModel {
     return has_mtp_ ? depth_ : 0;
   }
 
-  void capture_block_taps(int blk_id, int rows, bool prefill) {
+  void capture_block_taps(int blk_id, int rows, bool prefill, bool next_x_ready = false, bool head_x_ready = false) {
     if (cap_on_) {
       ensure(rows <= batch_, "capture rows exceed batch_");
       const int tj = cap_tap_of_[static_cast<size_t>(blk_id)];
@@ -6468,6 +6471,25 @@ class TpModel final : public TpStepModel {
             bf16 *fd = prefill ? dflash_->prefill_features(c) : dflash_->step_features(c);
             k_capture_stream_mean(*S.q, S.streams, fd, rows, fcols, lo - c * fcols, lo - fj * kDim, hi - lo);
           }
+        }
+      }
+      if (const int rj = dflash_read_of_[static_cast<size_t>(blk_id)]; rj >= 0) {
+        static const bool reuse_readout = env_flag("XEN_NEMO_READOUT_REUSE", true);
+        const int fcols = dflash_->feat_cols();
+        const bool head = (blk_id == 39);
+        const bool ready = reuse_readout && (head ? head_x_ready : next_x_ready);
+        for (int c = 0; c < C_; ++c) {
+          const int lo = std::max(rj * kDim, c * fcols), hi = std::min((rj + 1) * kDim, (c + 1) * fcols);
+          if (hi <= lo) continue;
+          auto &S = cs_[static_cast<size_t>(c)];
+          const bf16 *src_full = ready ? (head ? S.head_x_bf16 : S.x_bf16) : S.df_read_d;
+          if (!ready) {
+            const float *rd = head ? S.hc_head_read : S.blocks[static_cast<size_t>(blk_id + 1)].hc_attn_read;
+            const float *nw = head ? S.output_norm : S.blocks[static_cast<size_t>(blk_id + 1)].attn_norm;
+            k_read_streams_rms_bf16(*S.q, S.streams, rd, nw, nullptr, S.df_read_d, rows);
+          }
+          bf16 *fd = prefill ? dflash_->prefill_features(c) : dflash_->step_features(c);
+          kernels::df_copy_cols(*S.q, rows, src_full, kDim, lo - rj * kDim, fd, fcols, lo - c * fcols, hi - lo);
         }
       }
     }
@@ -7697,7 +7719,7 @@ class TpModel final : public TpStepModel {
         if (!has_ffn && fuse_head_here)
           head_pre_read = true;
         if (!has_ffn) {
-          capture_block_taps(i, rows, prefill);
+          capture_block_taps(i, rows, prefill, fuse_next, head_pre_read);
           continue;
         }
         for (int c = 0; c < C_; ++c)
@@ -7811,7 +7833,7 @@ class TpModel final : public TpStepModel {
         }
         if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
       }
-      capture_block_taps(i, rows, prefill);
+      capture_block_taps(i, rows, prefill, fuse_next, head_pre_read);
     }
 
     // Mandatory Cookbook Phase 7.4 Guard: preserve post-final-norm xn for ALL rows whenever cap_on_ == true.
@@ -9190,6 +9212,8 @@ public:
       S.dsa_tile = dsa_tile_;
       S.batch = batch_;
       S.emb_d = S.alloc<bf16>(size_t(batch_) * kDim);
+      if (dflash_ && dflash_->config().readout)
+        S.df_read_d = S.alloc<bf16>(size_t(batch_) * kDim);
       S.streams = S.alloc<float>(size_t(batch_) * kDim * 3);
       S.x = S.alloc<float>(size_t(batch_) * kDim);
       S.x_bf16 = S.alloc<bf16>(size_t(batch_) * kDim);
@@ -9474,6 +9498,7 @@ public:
     for (int j = 0; j < 5; ++j)
       cap_tap_of_[static_cast<size_t>(kDefaultTapLayers[static_cast<size_t>(j)])] = j;
     dflash_feat_of_.fill(-1);
+    dflash_read_of_.fill(-1);
     {
       const char *md = std::getenv("XEN_NEMO_MULTI_DRAFT");
       if (md && md[0] == '0' && md[1] == '\0') {
@@ -9537,7 +9562,12 @@ public:
 
       arch::DFlashTarget tg;
       tg.hidden = kDim;
-      tg.layers = 40;
+      // a readout drafter counts mixers and feed-forwards as layers of their own (72), a block drafter our 40 blocks
+      const bool readout = arch::DFlashConfig::load(cfg.dflash_dir, 16).readout;
+      int units = 0;
+      for (const auto &b : cs_[0].blocks) units += b.has_ffn ? 2 : 1;
+      tg.layers = readout ? units : 40;
+      tg.readouts = true;
       tg.vocab = kVocab;
       tg.eos = {2};
       for (int c = 0; c < C_; ++c) {
@@ -9565,9 +9595,16 @@ public:
         dflash_->set_wire_bf16(true);
       }
       int nf = 0;
-      for (int l = 0; l < 40; ++l) {
-        dflash_feat_of_[static_cast<size_t>(l)] = dflash_->feature_of(l);
-        if (dflash_feat_of_[static_cast<size_t>(l)] >= 0) ++nf;
+      if (readout) {
+        for (int i = 0, u = 0; i < 40; ++i) {
+          u += cs_[0].blocks[static_cast<size_t>(i)].has_ffn ? 2 : 1;  // the next block's mixer, or the head after the last
+          if ((dflash_read_of_[static_cast<size_t>(i)] = dflash_->feature_of(u)) >= 0) ++nf;
+        }
+      } else {
+        for (int l = 0; l < 40; ++l) {
+          dflash_feat_of_[static_cast<size_t>(l)] = dflash_->feature_of(l);
+          if (dflash_feat_of_[static_cast<size_t>(l)] >= 0) ++nf;
+        }
       }
       ensure(nf == static_cast<int>(dflash_->config().target_layers.size()) && nf > 0,
              "DBlaze-2 drafter target_layer_ids failed to map onto NemoChonk blocks 0..39");
