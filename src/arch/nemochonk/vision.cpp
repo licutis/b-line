@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "xenithium/kernels/encoder/vit.hpp"
+#include "xenithium/kernels/encoder/vit_cpu_attention.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/util/json.hpp"
@@ -416,43 +417,6 @@ void cpu_rope_inplace(int n, int heads, int hd, const float *cs, const float *sn
           b[i] = x1 * c - x2 * s;
           b[i + half] = x2 * c + x1 * s;
         }
-      }
-    }
-  });
-}
-
-void cpu_attention_full(int seq, int heads, int hd, const float *qkv, float scale, float *o, int nt) {
-  const int d = heads * hd;
-  const int qkv_stride = 3 * d;
-  const int total_jobs = heads * seq;
-  cpu_parallel_for(total_jobs, nt, [&](int j0, int j1) {
-    std::vector<float> scores(static_cast<size_t>(seq));
-    for (int job = j0; job < j1; ++job) {
-      const int h = job / seq;
-      const int qi = job - h * seq;
-      const float *q = qkv + static_cast<size_t>(qi) * qkv_stride + static_cast<size_t>(h) * hd;
-      float mx = -std::numeric_limits<float>::infinity();
-      for (int ki = 0; ki < seq; ++ki) {
-        const float *k = qkv + static_cast<size_t>(ki) * qkv_stride + d + static_cast<size_t>(h) * hd;
-        float dot = 0.0f;
-        for (int c = 0; c < hd; ++c) dot += q[c] * k[c];
-        const float s = dot * scale;
-        scores[static_cast<size_t>(ki)] = s;
-        if (s > mx) mx = s;
-      }
-      float sum = 0.0f;
-      for (int ki = 0; ki < seq; ++ki) {
-        const float e = std::exp(scores[static_cast<size_t>(ki)] - mx);
-        scores[static_cast<size_t>(ki)] = e;
-        sum += e;
-      }
-      const float inv = 1.0f / sum;
-      float *out = o + static_cast<size_t>(qi) * d + static_cast<size_t>(h) * hd;
-      for (int c = 0; c < hd; ++c) out[c] = 0.0f;
-      for (int ki = 0; ki < seq; ++ki) {
-        const float p = scores[static_cast<size_t>(ki)] * inv;
-        const float *v = qkv + static_cast<size_t>(ki) * qkv_stride + 2 * d + static_cast<size_t>(h) * hd;
-        for (int c = 0; c < hd; ++c) out[c] += p * v[c];
       }
     }
   });
@@ -880,7 +844,7 @@ struct PixtralVisionEncoder::Impl {
       const float *wqkv = cpu_resolve_mat(L.qkv, 3 * H, H);
       kernels::vit_linear_cpu(N, 3 * H, H, xn.data(), H, wqkv, nullptr, kernels::VitAct::none, nullptr, qkv.data(), 3 * H);
       cpu_rope_inplace(N, heads, hd, cos_v.data(), sin_v.data(), qkv.data(), nt);
-      cpu_attention_full(N, heads, hd, qkv.data(), scale, o.data(), nt);
+      kernels::vit_attention_cpu(N, heads, hd, qkv.data(), scale, o.data(), nt);
       const float *wwo = cpu_resolve_mat(L.wo, H, H);
       kernels::vit_linear_cpu(N, H, H, o.data(), H, wwo, nullptr, kernels::VitAct::none, x0.data(), x1.data(), H);
 
